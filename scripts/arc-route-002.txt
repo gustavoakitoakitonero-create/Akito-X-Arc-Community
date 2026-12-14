@@ -1,0 +1,55 @@
+# Offline QA. Same initial confirmations as checkpoint 002. Isolated profile only.
+# Analog times estimated from the 002 capture clock between f3560 and f6580.
+# Record evidence of movement independently. Timing cannot guarantee position.
+f900 press A 180
+f1650 press A 2600
+f3600+0ms stick l 0 -1
+f3600+3788ms stick l 0 0
+f3600+7404ms stick r 0.95 0
+f3600+8807ms stick r 0 0
+f3600+10764ms stick l -1 0
+f3600+13831ms stick l 0 0
+f3600+16044ms stick r -1 0
+f3600+17474ms stick r 0 0
+f3600+21962ms stick l 0 -0.9
+f3600+26039ms stick l 0 0
+f3600+33017ms stick l 0.9 0
+f3600+35965ms stick l 0 0
+f3600+40583ms stick r 0.85 0.1
+f3600+42030ms stick r 0 0
+f3600+45046ms stick l 0 0.9
+f3600+49555ms stick l 0 0
+f3600+54033ms stick l 0 -0.95
+f3600+58478ms stick l 0 0
+f3600+62853ms stick r -0.9 -0.1
+f3600+64199ms stick r 0 0
+f3600+70648ms stick l -1 0
+f3600+73501ms stick l 0 0
+f3600+77488ms stick l 0.96 0
+f3600+80895ms stick l 0 0
+f3600+93538ms stick l 0 -1
+f3600+97649ms stick l 0 0
+f3600+98667ms stick r 0.91 0
+f3600+99551ms stick r 0 0
+f3600+100667ms stick l -0.98 0
+f3600+102620ms stick l 0 0
+f3600+104576ms stick r -1 0
+f3600+105750ms stick r 0 0
+f3600+106868ms stick l 0 -1
+f3600+109348ms stick l 0 0
+f3600+110594ms stick l 0.98 0
+f3600+113265ms stick l 0 0
+f3600+115284ms stick r 0.88 0.22
+f3600+116293ms stick r 0 0
+f3600+117640ms stick l 0 1
+f3600+123282ms stick l 0 0
+f3600+125940ms stick l 0 -0.85
+f3600+130638ms stick l 0 0
+f3600+134767ms stick l -0.9 0
+f3600+138208ms stick l 0 0
+f3600+141637ms stick r -0.82 -0.2
+f3600+142663ms stick r 0 0
+f3600+146256ms stick l 0 -1
+f3600+148114ms stick l 0 0
+f3600+151254ms stick l 0.94 0
+f3600+154476ms stick l 0 0

@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Observe existing texture owners at the actual bind. Never walk a guest
+//! table again, infer a view from a shader hash, or request a new host copy.
+use super::{Arc, HostList, HostPipeline, OnceLock, strips, tiles};
+use crate::resource::HostTexture;
+use std::cell::RefCell;
+
+const MAX_BOUND: usize = 12;
+
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_ARC_TILE_UAV").as_deref() == Ok("1")
+            || super::hdr::enabled()
+            || super::light::enabled()
+    })
+}
+
+pub(crate) struct Bindings {
+    pub(super) writes: Vec<super::writers::Region>,
+    buffers_only: bool,
+    pub(super) inputs: super::inputs::Inputs,
+    pub(super) window: u64,
+    list: u64,
+    pub(super) owners: Vec<Arc<HostTexture>>,
+    pub(super) overflow: bool,
+    pub(super) mask: Option<super::light::Bound>,
+}
+
+thread_local! {
+    static BIND: RefCell<Option<Bindings>> = const { RefCell::new(None) };
+}
+
+struct Scope(Option<Bindings>);
+impl Drop for Scope {
+    fn drop(&mut self) {
+        BIND.replace(self.0.take());
+    }
+}
+
+pub(crate) fn collect(
+    list: &HostList,
+    p: &HostPipeline,
+    bind: impl FnOnce() -> bool,
+) -> (bool, Option<Bindings>) {
+    let active = super::window().filter(|_| {
+        if super::light::enabled() {
+            return super::light::focused(p) || (p.compute && super::writers::enabled());
+        }
+        if super::hdr::enabled() {
+            return p.compute;
+        }
+        matches!(p.rects, crate::pipeline::host::RectMode::GeometryShader)
+            && p.stages
+                .first()
+                .is_some_and(|s| tiles::class(&s.shader.hash).is_some())
+    });
+    let Some(window) = active else {
+        return (bind(), None);
+    };
+    let _scope = Scope(BIND.replace(Some(Bindings {
+        writes: Vec::new(),
+        buffers_only: !super::light::focused(p),
+        inputs: Default::default(),
+        window,
+        list: list.id(),
+        owners: Vec::new(),
+        overflow: false,
+        mask: None,
+    })));
+    let ok = bind();
+    (ok, BIND.take())
+}
+
+pub(super) fn writer(list: &HostList, region: super::writers::Region) {
+    BIND.with_borrow_mut(|active| {
+        if let Some(b) = active
+            && b.list == list.id()
+            && b.writes.len() < 4
+            && !b.writes.iter().any(|r| r.same(&region))
+        {
+            b.writes.push(region);
+        }
+    });
+}
+
+pub(super) fn input(list: &HostList, observe: impl FnOnce(&mut super::inputs::Inputs)) {
+    BIND.with_borrow_mut(|active| {
+        if let Some(b) = active
+            && b.list == list.id()
+        {
+            observe(&mut b.inputs);
+        }
+    });
+}
+
+pub(crate) fn note_mask(list: &HostList, bound: super::light::Bound) {
+    BIND.with_borrow_mut(|active| {
+        if let Some(bindings) = active
+            && bindings.list == list.id()
+        {
+            bindings.mask = Some(bound);
+        }
+    });
+}
+
+fn remember<T>(owners: &mut Vec<Arc<T>>, copy: &Arc<T>) -> bool {
+    if owners.iter().any(|t| Arc::ptr_eq(t, copy)) {
+        return true;
+    }
+    if owners.len() >= MAX_BOUND {
+        return false;
+    }
+    owners.push(copy.clone());
+    true
+}
+
+pub(crate) fn note(list: &HostList, copy: &Arc<HostTexture>) {
+    BIND.with_borrow_mut(|active| {
+        if let Some(bindings) = active
+            && bindings.list == list.id()
+            && !bindings.buffers_only
+            && copy.rest().is_none()
+        {
+            bindings.overflow |= !remember(&mut bindings.owners, copy);
+        }
+    });
+}
+
+pub(super) struct Set {
+    bound: usize,
+    overflow: bool,
+    probes: Vec<strips::Probe>,
+}
+
+impl Bindings {
+    pub(super) fn prepare(self, list: &HostList) -> Set {
+        let mut set = Set {
+            bound: self.owners.len(),
+            overflow: self.overflow,
+            probes: Vec::new(),
+        };
+        if self.list == list.id() {
+            for texture in self.owners {
+                // Already bounded by MAX_BOUND and the shared strip budget.
+                if let Some(probe) = strips::prepare_uav(list, texture) {
+                    set.probes.push(probe);
+                }
+            }
+        }
+        set
+    }
+}
+
+impl Set {
+    pub(super) fn copy(&self, list: &HostList, after: bool) {
+        for probe in &self.probes {
+            probe.copy(list, after);
+        }
+    }
+
+    pub(super) fn log(&self, window: u64, list: u64, slot: usize, instances: u32) {
+        tracing::info!(
+            window,
+            list,
+            slot,
+            instances,
+            bound = self.bound,
+            sampled = self.probes.len(),
+            overflow = self.overflow,
+            "Arc tile views"
+        );
+        for probe in &self.probes {
+            probe.log_uav(window, list, slot);
+        }
+    }
+}
+
+#[test]
+fn arc_bindings_deduplicate_by_owner_and_bound_retention() {
+    let mut held = Vec::new();
+    let same = Arc::new(0);
+    for _ in 0..MAX_BOUND {
+        assert!(remember(&mut held, &same));
+    }
+    assert_eq!(held.len(), 1);
+    for _ in 1..MAX_BOUND {
+        assert!(remember(&mut held, &Arc::new(0)));
+    }
+    assert!(remember(&mut held, &same));
+    assert!(!remember(&mut held, &Arc::new(1)));
+    drop(held);
+    assert_eq!(Arc::strong_count(&same), 1);
+}

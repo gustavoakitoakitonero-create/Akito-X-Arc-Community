@@ -1,0 +1,78 @@
+/* Akito X Arc, 2026-12-12 */
+.arc-profile {
+  margin: 0 0 14px;
+  padding: 15px 17px;
+  border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--border));
+  border-radius: 12px;
+  background: linear-gradient(115deg, #00A8FF18, transparent 72%), var(--bg-elevated);
+  color: var(--fg);
+}
+.arc-profile .arc-line, .arc-profile .arc-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px 10px;
+}
+.arc-profile .arc-line { justify-content: space-between; font-size: 14px; }
+.arc-profile .arc-tech { font-size: 12px; color: var(--fg-muted); }
+.arc-profile p { margin: 8px 0 12px; font-size: 12px; line-height: 1.5; color: var(--fg-muted); }
+.arc-profile .btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+.arc-profile.arc-compact { padding: 10px 14px; margin: 6px 0; }
+.arc-profile.arc-compact .arc-line { font-size: 12px; }
+.arc-profile.arc-compact .arc-buttons { margin-top: 8px; }
+.arc-build { font-size: 11px; text-align: center; color: var(--fg-muted); padding: 5px; }
+
+/* Arc blue and mint. Keep custom palettes fully usable. */
+.rail .wordmark {
+  flex-direction: row; align-items: center; gap: 10px;
+  padding: 3px 7px 22px; user-select: none;
+}
+.wordmark .arc-symbol { flex: 0 0 36px; width: 36px; height: 36px; pointer-events: none; }
+.wordmark .wordmark-name {
+  font-size: 19px; font-stretch: normal; font-style: normal;
+  line-height: 1.05; letter-spacing: .025em; white-space: nowrap;
+}
+.wordmark-name b { color: var(--ok); font-weight: 900; }
+.rail .arc-build {
+  color: var(--fg-muted); display: flex; align-items: center;
+  gap: 7px; font-size: 10px; letter-spacing: .08em; font-weight: 700;
+}
+.arc-build span:last-child { color: var(--accent); margin-left: auto; }
+.arc-led { width: 7px; height: 7px; background: var(--ok); border-radius: 50%; }
+:root[data-theme="ember"] .rail {
+  background: linear-gradient(170deg, color-mix(in srgb, var(--accent) 10%, var(--bg-elevated)), var(--bg-elevated) 44%, color-mix(in srgb, var(--ok) 6%, var(--bg)));
+}
+:root[data-theme="ember"] .nav-item[aria-selected="true"] {
+  color: var(--fg); background: color-mix(in srgb, var(--accent) 18%, var(--bg-elevated));
+}
+:root[data-theme="ember"] .nav-item[aria-selected="true"]::before { background: var(--ok); }
+:root[data-theme="ember"] .btn.primary:not(:disabled):not(.is-running) {
+  background: linear-gradient(108deg, var(--accent), var(--ok)); color: var(--accent-fg);
+  border-color: transparent; font-weight: 750;
+}
+:root[data-theme="ember"] .btn.primary:hover:not(:disabled):not(.is-running) { filter: brightness(1.1); }
+.arc-profile .arc-line .arc-tech { color: var(--ok); }
+.arc-profile .arc-buttons .arc-tech { color: var(--accent); }
+@media(max-width: 940px) {
+  .wordmark .arc-symbol { width: 28px; flex-basis: 28px; }
+  .wordmark .wordmark-name { font-size: 16px; }
+}
+@media(max-width: 820px) {
+  .rail .wordmark { padding-inline: 0; justify-content: center; }
+  .wordmark .wordmark-name, .rail .arc-build { display: none; }
+}
+.arc-keys {
+  border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px;
+  color: var(--fg-muted); font-size: 12px; line-height: 1.7;
+}
+.arc-keys kbd { color: var(--ok); font-weight: 700; font-family: inherit; }
+
+/* Include queue depth next to the presentation rate. */
+.live-panel { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 960px) { .live-panel { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* Keep the localized display size and the console profile readable together. */
+.quick-pair .select-wrap:has(#quick-resolution),
+.setting-control-cell .select-wrap:has(select[data-option="resolution"]) {
+  width: min(300px, 42vw);
+  max-width: 100%;
+}

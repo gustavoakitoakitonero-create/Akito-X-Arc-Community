@@ -1,0 +1,104 @@
+# Offline QA. Same initial confirmations as checkpoint 002. Isolated profile only.
+# Route 005. 60 FPS request. Hold A after the opening card seen at frame 2048. Follow the tutorial prompt to hold LT by the bunks.
+# No dialogue choice is assumed. Confirm the response from captures.
+# Keep the 003 prefix until 122 s. Walk forward, back away and steer
+# with both sticks for the second window. No menu actions or interaction
+# buttons added. Do not infer travel from the stick readings alone.
+# Analog times estimated from the 002 capture clock between f3560 and f6580.
+# Record evidence of movement independently. Timing cannot guarantee position.
+f900 press A 180
+f2300 press A 2600
+f4650+0ms stick l 0 -1
+f4650+3788ms stick l 0 0
+f4650+7404ms stick r 0.95 0
+f4650+8807ms stick r 0 0
+f4650+10764ms stick l -1 0
+f4650+13831ms stick l 0 0
+f4650+16044ms stick r -1 0
+f4650+17474ms stick r 0 0
+f4650+21962ms stick l 0 -0.9
+f4650+26039ms stick l 0 0
+f4650+33017ms stick l 0.9 0
+f4650+35965ms stick l 0 0
+f4650+38000ms trigger l 1
+f4650+40583ms stick r 0.85 0.1
+f4650+42030ms stick r 0 0
+f4650+45046ms stick l 0 0.9
+f4650+49555ms stick l 0 0
+f4650+53000ms trigger l 0
+f4650+54033ms stick l 0 -0.95
+f4650+58478ms stick l 0 0
+f4650+62853ms stick r -0.9 -0.1
+f4650+64199ms stick r 0 0
+f4650+70648ms stick l -1 0
+f4650+73501ms stick l 0 0
+f4650+77488ms stick l 0.96 0
+f4650+80895ms stick l 0 0
+f4650+93538ms stick l 0 -1
+f4650+97649ms stick l 0 0
+f4650+98667ms stick r 0.91 0
+f4650+99551ms stick r 0 0
+f4650+100667ms stick l -0.98 0
+f4650+102620ms stick l 0 0
+f4650+104576ms stick r -1 0
+f4650+105750ms stick r 0 0
+f4650+106868ms stick l 0 -1
+f4650+109348ms stick l 0 0
+f4650+110594ms stick l 0.98 0
+f4650+113265ms stick l 0 0
+f4650+115284ms stick r 0.88 0.22
+f4650+116293ms stick r 0 0
+f4650+117640ms stick l 0 1
+f4650+128000ms stick l 0 0
+f4650+129200ms stick l -0.94 0
+f4650+131600ms stick l 0 0
+f4650+132400ms stick r 0.75 0
+f4650+133250ms stick r 0 0
+f4650+134500ms stick l 0 1
+f4650+143900ms stick l 0 0
+f4650+145000ms stick l 0 -0.8
+f4650+147700ms stick l 0 0
+f4650+148000ms stick r -0.74 0
+f4650+148850ms stick r 0 0
+f4650+150000ms stick l 0.9 0.35
+f4650+152700ms stick l 0 0
+f4650+153100ms stick l 0 1
+f4650+163700ms stick l 0 0
+f4650+165700ms stick r 0.62 0
+f4650+166400ms stick r 0 0
+f4650+167500ms stick l 0 1
+f4650+174300ms stick l 0 0
+f4650+175300ms stick l 0 -1
+f4650+178600ms stick l 0 0
+f4650+179600ms stick r -0.8 0
+f4650+180800ms stick r 0 0
+f4650+181800ms stick l 0 1
+f4650+190500ms stick l 0 0
+f4650+192500ms stick l 0.95 0
+f4650+196500ms stick l 0 0
+f4650+197100ms stick r 0.84 0
+f4650+198200ms stick r 0 0
+f4650+199000ms stick l 0 1
+f4650+209000ms stick l 0 0
+f4650+210000ms stick l -0.82 0.38
+f4650+213000ms stick l 0 0
+f4650+213500ms stick l 0 -1
+f4650+216800ms stick l 0 0
+f4650+218500ms stick r -0.68 0
+f4650+219400ms stick r 0 0
+f4650+220400ms stick l 0 1
+f4650+229000ms stick l 0 0
+f4650+231000ms stick r 0.73 0
+f4650+232000ms stick r 0 0
+f4650+233000ms stick l 0 1
+f4650+242600ms stick l 0 0
+f4650+243100ms stick l -0.88 0
+f4650+245900ms stick l 0 0
+f4650+246300ms stick r -0.64 0
+f4650+247300ms stick r 0 0
+f4650+248000ms stick l 0 1
+f4650+258900ms stick l 0 0
+f4650+260000ms stick l 0 -1
+f4650+263000ms stick l 0 0
+f4650+264000ms stick l 0 1
+f4650+276000ms stick l 0 0
