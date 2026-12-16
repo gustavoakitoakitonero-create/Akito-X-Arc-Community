@@ -406,6 +406,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             once_failed("dispatching", result);
             return;
         }
+        // FSR uses the actual dispatch ratio, not a XeSS quality enum.
+        crate::dlss::record_aa("fsr", -1, title.render, title.upscale);
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
         // The frame's depth, motion vectors and camera, for the frame
@@ -449,4 +451,20 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[test]
+#[ignore = "B580 and verified FSR DX12 libraries"]
+fn arc_b580_fsr_native_context() {
+    let host=crate::host::host().unwrap();
+    assert!(host.is_arc_b580());
+    println!("{}",prepare().unwrap());
+    let desc=CreateUpscale{header:Header::new(ffx::CREATE_UPSCALE),flags:0x29,
+        max_render:[1920,1080],max_upscale:[1920,1080],message:None};
+    let (ctx,result)=create(std::ptr::from_ref(&desc).cast());
+    assert_eq!(result,ffx::OK);
+    assert!(ctx.runtime.is_some());
+    drop(ctx);
+    // SAFETY: the host owns the live device. No frame is submitted.
+    unsafe { host.device.GetDeviceRemovedReason().unwrap() };
 }

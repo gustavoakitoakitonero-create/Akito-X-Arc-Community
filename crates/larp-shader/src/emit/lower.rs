@@ -281,6 +281,14 @@ enum Val {
 }
 
 pub(crate) struct Lowered {
+    /// A split console wave synchronizes its two halves in a loop with per-lane exits.
+    /// This belongs to this attempt only. A later form can eliminate the loop.
+    pub loop_barriers: bool,
+    /// A split console wave executes multiple returning LDS counter atomics
+    /// (`ds_add_rtn_u32`, `ds_sub_rtn_u32`), where the two 32-lane host waves
+    /// can interleave in different orders across counters instead of preserving
+    /// single-wave lane order.
+    pub split_lds_atomics: bool,
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
@@ -1569,6 +1577,23 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
     Some(tests)
 }
 
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run (the loop's other blocks). The
+/// threads of a group pass through each of them a different number of times. None with an
+/// indirect exit.
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
+}
+
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
 /// there see the whole quad. No per-lane branch whose lanes can differ within a quad
 /// separates the block from the entry: branches on uniform conditions, those the wave takes
@@ -2448,6 +2473,39 @@ pub fn arc_lds_fence() -> bool {
     ARC_LDS.load(std::sync::atomic::Ordering::Acquire)
 }
 
+// Adapted from LarpCity #6591, 8cff4c4a (GPL-3.0-or-later).
+// Independent cache identity: this changes DXIL, not the LDS fence policy.
+static ARC_RAY_HIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_arc_ray_hit(on: bool) {
+    ARC_RAY_HIT.store(on, std::sync::atomic::Ordering::Release);
+}
+
+pub fn arc_ray_hit() -> bool {
+    ARC_RAY_HIT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static ARC_PERMUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_arc_permute(on: bool) {
+    ARC_PERMUTE.store(on, std::sync::atomic::Ordering::Release);
+}
+
+pub fn arc_permute() -> bool {
+    ARC_PERMUTE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(super) fn arc_byte(s: &mut Shader, c: usize, value: V, shift: V, ubfe: bool) -> V {
+    if ubfe {
+        let width = s.m.i32(8);
+        s.op(c, "tertiary.i32", Attr::ReadNone, s.t.i32, 52, &[width, shift, value])
+    } else {
+        let t = s.m.bin(c, Bin::LShr, value, shift);
+        let mask = s.m.i32(255);
+        s.m.bin(c, Bin::And, t, mask)
+    }
+}
+
 fn arc_lds_candidate(enabled: bool, compute: bool, split: bool, custom: bool) -> bool {
     enabled && compute && !split && !custom
 }
@@ -3065,10 +3123,7 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
-    let was = LANE_PAIRS.replace(true);
-    let r = f();
-    LANE_PAIRS.set(was);
-    r
+    crate::with_translation_setting(&LANE_PAIRS, true, f)
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
@@ -3420,7 +3475,9 @@ impl<'a> Lower<'a> {
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // Paired programs express IDs through flat thread / wave indices.
+                || LANE_PAIRS.get();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -4537,6 +4594,29 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        // LarpCity #6131. When lanes leave a loop independently, the two halves can
+        // wait for each other forever, including at an exchange in the loop test itself.
+        let loop_barriers = self.halves.is_some()
+            && !self.meets.is_empty()
+            && super::one_console_wave(self.x.native)
+            && own_loop_blocks(self.x.st)
+                .is_some_and(|blocks| self.meets.iter().any(|&b| blocks.get(b) == Some(&true)));
+        // Two 32-lane host waves running one 64-lane console wave race independently
+        // on each returning LDS counter atomic, so successive atomics can interleave
+        // in different orders (e.g. CS_Visibility 369cbe906ea72764 assigns emitter
+        // sort-key prefixes and sorted-buffer base offsets via two ds_add_rtn_u32 ops).
+        let split_lds_atomics = self.halves.is_some()
+            && self.split_lds
+            && super::one_console_wave(self.x.native)
+            && self
+                .x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.insts)
+                .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+                .count()
+                >= 2;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4549,6 +4629,8 @@ impl<'a> Lower<'a> {
             self.s.finish()
         };
         Ok(Lowered {
+            loop_barriers,
+            split_lds_atomics,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -13106,6 +13188,8 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                // Keep sign replication, mixed constants and dynamic selectors unchanged.
+                let ubfe = arc_permute() && sel.to_le_bytes().iter().all(|&x| x < 8);
                 let mut r = k(self, 0);
                 for i in 0..4 {
                     let pick = sel >> (8 * i) & 0xFF;
@@ -13113,9 +13197,7 @@ impl<'a> Lower<'a> {
                         0..=7 => {
                             let (src, n) = if pick < 4 { (b, pick) } else { (a, pick - 4) };
                             let sh = k(self, 8 * n);
-                            let t = self.s.m.bin(c, Bin::LShr, src, sh);
-                            let ff = k(self, 0xFF);
-                            self.s.m.bin(c, Bin::And, t, ff)
+                            arc_byte(&mut self.s, c, src, sh, ubfe)
                         }
                         8..=11 => {
                             let src = if pick < 10 { b } else { a };
@@ -16466,7 +16548,7 @@ mod color_output_tests {
 }
 
 #[cfg(test)]
-mod int_image_load_tests {
+pub(super) mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -16658,7 +16740,7 @@ mod int_image_load_tests {
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
     /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    pub(in crate::emit) fn dxil_names(dxil: &[u8]) -> Vec<String> {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)

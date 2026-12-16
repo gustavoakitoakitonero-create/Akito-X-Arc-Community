@@ -2043,7 +2043,8 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let headroom = crate::host::tightest_memory(crate::pipeline::avail_memory_headroom());
+        let idle_ms = crate::host::ram_idle_ms(headroom).min(crate::heaps::retention().idle_ms);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -2246,8 +2247,8 @@ impl Shadow {
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
-        let len = asked.min(self.start + self.len - address);
-        let first = list.hold_copy(self);
+        let len = asked.min(self.left(address));
+        let first = list.hold_read(self, address, len);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -2553,6 +2554,8 @@ impl Shadow {
             return Some((buffer.1.clone(), offset - from, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
+        let pool = if self.fed { crate::hostmem::Pool::FedHeap } else { crate::hostmem::Pool::Copies };
+        crate::hostmem::placed_view(pool, &buffer, bytes, &lines.heap, from, crate::hostmem::arc_ranges::Kind::Alias);
         crate::host::name(&buffer, || {
             format!("the title's graphics heap fed in the card's memory from {from:#x}, for typed views on an element")
         });
@@ -2646,22 +2649,40 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.declare_writes(list, address, len, true);
+    }
+
+    // Membership in the address directory is not a store to every owned byte.
+    #[track_caller]
+    pub(crate) fn gpu_writes_directory(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.declare_writes(list, address, len, false);
+    }
+
+    #[track_caller]
+    fn declare_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, explicit: bool) {
+        let len = len.min(self.left(address));
+        let retain = || {
+            if explicit {
+                list.hold_write(self, address, len);
+            } else {
+                list.hold_copy(self);
+            }
+        };
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.place.wrote();
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
         if self.fed {
-            list.hold_copy(self);
+            retain();
             return;
         }
-        let len = len.min(self.left(address));
         // A buffer object's copy: shaders writing it is a fault of the
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
         if let Some(object) = &self.uploaded {
             object.leave(crate::bufobj::Leave::ShaderWrites);
-            list.hold_copy(self);
+            retain();
             return;
         }
         // Memory the GPU owns: what shaders write stays in the copy; of a
@@ -2670,7 +2691,7 @@ impl Shadow {
             if self.pieces {
                 crate::pieces::gpu_written(address, len);
             }
-            list.hold_copy(self);
+            retain();
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
             }
@@ -5732,6 +5753,10 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
         let (buffer, data) = host.shared_buffer(crate::hostmem::Pool::Copies, len)?;
         return Some((buffer, data, None));
     }
+    // The full heap (including GRID12_SLACK) is charged above. Its
+    // CPU-mapped first buffer was absent from the VA book. Track only
+    // its payload, never the padding or a second physical charge.
+    crate::hostmem::placed_view(crate::hostmem::Pool::Copies, &buffer, size, &heap, 0, crate::hostmem::arc_ranges::Kind::Placed);
     crate::made::at("shared buffer", size);
     crate::host::MADE[2].fetch_add(1, Ordering::Relaxed);
     crate::host::MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -5745,6 +5770,46 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
         mapped: 0,
     };
     Some((buffer, data.cast::<u8>(), Some(lines)))
+}
+
+#[test]
+#[ignore = "B580 debug layer, isolated mapped window with a stride-12 alias"]
+fn arc_window_alias_book() {
+    use crate::hostmem::arc_ranges as book;
+    let h = host().unwrap();
+    assert!(h.is_arc_b580());
+    book::enable();
+    let base = 0x40000000;
+    let tile = 65536;
+    let (buffer, data, lines) = heap_window_buffer(base, tile * 3).unwrap();
+    assert!(lines.is_some());
+    // SAFETY: the mapped buffer and its alias are both live here.
+    let va = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, va, base, tile * 3);
+    shadow.lines = lines;
+    shadow.window = true;
+    let (alias, offset, width) = shadow.on_element(base + tile + 12, 12).unwrap();
+    assert_eq!((offset, width), (12, 2 * tile));
+    // SAFETY: independent COM reference to the alias.
+    let at = unsafe { alias.GetGPUVirtualAddress() };
+    let report = |addr| {
+        let mut b = Vec::new();
+        book::report(&mut b, addr).unwrap();
+        String::from_utf8(b).unwrap()
+    };
+    let initial = report(va);
+    let next = report(at);
+    assert!(initial.contains("kind=Placed pool=Copies"), "{initial}");
+    assert!(next.contains("kind=Alias pool=Copies") && next.contains("heap_offset=0x10000"), "{next}");
+    let key = initial.split("heap_key=").nth(1).unwrap().split_whitespace().next().unwrap();
+    assert_ne!(key, "0x0");
+    assert!(next.contains(&format!("heap_key={key}")));
+    drop(alias);
+    drop(shadow);
+    assert!(report(va).contains("state=released relation=byte"));
+    assert!(report(at).contains("state=released relation=byte"));
+    assert_eq!(h.log_messages(), None);
+    println!("B580 window VA and alias, same heap, independent lifetime tags, no retained COM objects");
 }
 
 fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
@@ -6805,4 +6870,9 @@ mod wide_chunk_tests {
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn arc_held_fixture(base: u64) -> Arc<Shadow> {
+    Arc::new(Shadow::owned_copy(base, 65536, true).expect("test buffer"))
 }

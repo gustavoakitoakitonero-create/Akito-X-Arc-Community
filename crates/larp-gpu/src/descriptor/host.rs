@@ -8,6 +8,7 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
+use crate::feature_query::FeatureQuery as _;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -89,6 +90,9 @@ pub(crate) struct HostHeap {
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
     /// buffers from the whole heap.
     buffers: Mutex<std::collections::BTreeSet<u32>>,
+    // Adapted from aptenstudio, larpcity/larp #6652 (GPL-3.0-or-later).
+    // One bit per title view. No additional resource or heap references.
+    held_buffers: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
@@ -152,6 +156,16 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// ([`HostHeap::buffer_slot_freed`]), and those of them that held a buffer
 /// view, since the last frame-rate line.
 pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+// Monotonic QA counters. A skipped null is a mirror attempt, not a unique
+// slot or evidence that a particular draw read the view.
+static BUFFER_GUARD: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(crate) fn held_report(frame: u64) {
+    let [held, returned, avoided] = BUFFER_GUARD.each_ref()
+        .map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+    tracing::info!(frame, held, returned, avoided, "Arc buffer slot totals");
+}
 
 /// Bytes per element of a buffer view, as the console's descriptor holds
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
@@ -241,7 +255,7 @@ fn reported_view_limit(device: &ID3D12Device) -> Option<u32> {
     let mut data = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
     // SAFETY: the structure matches the requested feature and lives through the call.
     unsafe {
-        device.CheckFeatureSupport(
+        device.check_feature(
             D3D12_FEATURE_D3D12_OPTIONS19,
             (&raw mut data).cast(),
             std::mem::size_of_val(&data) as u32,
@@ -560,6 +574,8 @@ impl HostHeap {
             strides,
             shifts,
             buffers: Mutex::default(),
+            held_buffers: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
+                .map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             changed: Mutex::default(),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
@@ -1311,7 +1327,10 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        if !self.raw_at(self.dynamic_base, &buffer, 0, len) {
+            // No valid table range to advertise to subsequent draws.
+            return None;
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1485,6 +1504,49 @@ impl HostHeap {
         self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
     }
 
+    fn lists_buffer(&self, index: u32) -> bool {
+        if self.sampler || index >= self.count { return false; }
+        match &self.mirror {
+            Some(mirror) => mirror.is_buffer(index),
+            None => self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index),
+        }
+    }
+
+    pub(crate) fn buffer_slot_held(&self, index: u32) -> bool {
+        self.held_buffers.get((index / 64) as usize).is_some_and(|word| {
+            word.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (index % 64)) != 0
+        })
+    }
+
+    pub(crate) fn hold_buffer_slot(&self, index: u32) {
+        if self.sampler || index >= self.count { return; }
+        // Same stripe and lock order as make_from -> note_buffer. Even a
+        // concurrent first publication of a buffer must precede this check.
+        let _slot = self.made.lock(index);
+        if self.lists_buffer(index) {
+            let bit = 1u64 << (index % 64);
+            let old = self.held_buffers[(index / 64) as usize]
+                .fetch_or(bit, std::sync::atomic::Ordering::Release);
+            if old & bit == 0 && crate::pipeline::arc_trace::enabled() {
+                BUFFER_GUARD[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn release_buffer_slot(&self, index: u32) -> bool {
+        if !self.buffer_slot_held(index) { return false; }
+        let _slot = self.made.lock(index);
+        let bit = 1u64 << (index % 64);
+        let was = self.held_buffers[(index / 64) as usize]
+            .fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+        if was & bit == 0 { return false; }
+        if crate::pipeline::arc_trace::enabled() {
+            BUFFER_GUARD[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+        true
+    }
+
     /// The title gave title slot `index` back to its view pool
     /// (`super::view_slot_freed`): if the slot is among those holding
     /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
@@ -1493,9 +1555,11 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        if self.lists_buffer(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            if !self.buffer_slot_held(index) {
+                self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            }
         }
     }
 
@@ -1710,8 +1774,9 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+    #[must_use]
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+        let Some(host) = host() else { return false };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1726,9 +1791,14 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        let shown = crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
+        if shown {
+            self.keep_shown(index, buffer);
+        } else {
+            self.keep(index, None);
+        }
+        shown
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -1918,6 +1988,14 @@ impl HostHeap {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // The public record is absent. A draw which already refers to its
+        // heap index still needs the published descriptor and stride.
+        if view.is_none() && self.buffer_slot_held(index) {
+            if crate::pipeline::arc_trace::enabled() {
+                BUFFER_GUARD[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return None;
+        }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -2602,6 +2680,12 @@ unsafe impl Sync for Shifts<ID3D12Resource> {}
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl<B> Shifts<B> {
+    #[cfg(test)]
+    pub(super) unsafe fn test_table(buffer: B, card: *mut u32, slots: usize) -> Self {
+        let held = (0..slots).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        Self { buffer, card, held }
+    }
+
     /// Over the table mapped at `card`, kept alive by `buffer`:
     /// `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(buffer: B, card: *mut u32) -> Self {
@@ -3087,7 +3171,9 @@ pub(crate) fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at) {
+        return None;
+    }
     if typed && structured.NumElements==212160 && desc.Format.0==42 && crate::host::arc_args::light::enabled() {
         static SEEN_GRID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SEEN_GRID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<16 {
@@ -3356,7 +3442,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
 
 /// Capabilities of one DXGI format on the host device. Standard formats
 /// are queried once and shared by the buffer and texture checks.
-fn format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
+pub(crate) fn format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
     use std::sync::OnceLock;
     static FORMATS: [OnceLock<D3D12_FORMAT_SUPPORT1>; 256] = [const { OnceLock::new() }; 256];
     let cached = FORMATS.get(format.0 as usize);
@@ -3368,7 +3454,7 @@ fn format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
         let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
         // SAFETY: a plain query into a struct of its size.
         let result = unsafe {
-            host.device.CheckFeatureSupport(
+            host.device.check_feature(
                 D3D12_FEATURE_FORMAT_SUPPORT,
                 (&raw mut support).cast(),
                 size_of_val(&support) as u32,
@@ -3848,13 +3934,19 @@ pub(crate) struct TextureSide {
     /// Of an unordered view of a depth texture: its colour twin, which the
     /// writes go to (`crate::resource::Twin`).
     pub(crate) twin: Option<std::sync::Arc<crate::resource::Twin>>,
-    /// Of a shader view of a texture made for a placed view: the texture the
-    /// host writes in the same memory, whose texels it shows
-    /// (`crate::resource::alias_of`).
-    pub(crate) alias: Option<usize>,
+    /// Placement is stable. The writer at that address can change while a
+    /// staged descriptor survives, including initially unbound -> bound.
+    pub(crate) may_alias: bool,
+    /// Only for the diagnostics comparison, never dereferenced or retained.
+    #[cfg(feature = "diagnostics")]
+    alias: Option<usize>,
 }
 
 impl TextureSide {
+    pub(crate) fn current_alias(&self, view: crate::object::This) -> Option<crate::resource::Held> {
+        if self.may_alias { crate::resource::alias_of(view) } else { None }
+    }
+
     /// Of `view`, a view as [`placed_texture`] leaves it (`placed`: one it
     /// gave), found as a use finds it: the host copy is made if it is not
     /// yet. Empty for a view of neither kind.
@@ -3866,7 +3958,9 @@ impl TextureSide {
                     cast: placed && !crate::resource::made_for_views(this),
                     copy: crate::resource::host_side(this).map(|(copy, _)| copy),
                     twin: None,
-                    alias: crate::resource::alias_of(this).map(|source| source as usize),
+                    may_alias: crate::resource::made_for_views(this),
+                    #[cfg(feature = "diagnostics")]
+                    alias: crate::resource::alias_of(this).map(|source| source.get() as usize),
                 }
             }
             View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
@@ -3890,6 +3984,7 @@ impl TextureSide {
         self.cast == other.cast
             && same(&self.copy, &other.copy)
             && same(&self.twin, &other.twin)
+            && self.may_alias == other.may_alias
             && self.alias == other.alias
     }
 }
@@ -4078,8 +4173,19 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    clear_view(view, at, None);
+}
+
+/// The guest identity can be gone or reused when a retained slot retires.
+/// For object views the retained host object is authoritative. Placed views
+/// carry the resource dimension inline and need no object lookup.
+pub(super) fn clear_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, held: Option<&ID3D12Resource>) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let is_buffer = |r: &usize| match held {
+        // SAFETY: the caller still owns this COM reference for the entire write.
+        Some(resource) => unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER },
+        None => crate::resource::buffer_bytes(*r as crate::object::This).is_some(),
+    };
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
@@ -4246,6 +4352,9 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
     crate::shows::wrote(at, None, "null");
 }
+
+#[cfg(test)]
+mod arc_slot;
 
 #[cfg(test)]
 mod tests {

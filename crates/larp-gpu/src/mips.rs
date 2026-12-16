@@ -1562,6 +1562,23 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     }
 }
 
+// VODKA v0.7.1, 0585b408. Keep a complete old image until all the
+// incoming and retained pieces can be published. Initial 2D fallbacks
+// remain supported. A volume needs a whole subresource from its first use.
+fn publishable_change(volume: bool, old_complete: bool, complete: bool, first: u32, levels: u32) -> bool {
+    (!volume && !old_complete) || (complete && first < levels)
+}
+
+#[test]
+fn arc_incomplete_texture_never_replaces_complete_or_volume() {
+    assert!(!publishable_change(false, true, false, 1, 5));
+    assert!(!publishable_change(true, false, false, 0, 5));
+    assert!(!publishable_change(true, true, true, 5, 5));
+    assert!(publishable_change(false, false, false, 1, 5));
+    assert!(publishable_change(false, true, true, 1, 5));
+    assert!(publishable_change(true, true, true, 0, 5));
+}
+
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
 /// handle shows from now on, and the drain makes the slots showing the
@@ -1571,6 +1588,12 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// no copy (module comment, "Kept textures": the order).
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
+    if hosted.unmade() {
+        if c.found && let Some(name) = c.name {
+            store.release(name, &hosted);
+        }
+        return;
+    }
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.
@@ -1606,7 +1629,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     // Whether it will hold every piece of its levels, and their hashes.
+    let volume = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let mut whole = missing == 0;
+    if !publishable_change(volume, r.shown_whole, whole, c.first, layout.desc.mips) { return; }
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
@@ -1635,6 +1660,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     whole = false;
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
+                if !publishable_change(volume, r.shown_whole, whole, c.first, layout.desc.mips) { return; }
                 add(CARD_COPIES, subresources.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
@@ -1649,6 +1675,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
+    if !publishable_change(volume, r.shown_whole, whole, c.first, layout.desc.mips) { return; }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -1842,7 +1869,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        self.limit = kept_limit(f.target(), kept_cap()).min(crate::heaps::retention().mips);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2386,24 +2413,18 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     handle
 }
 
-/// Staged snapshots may use at most an eighth of the measured free RAM
-/// or commit headroom, whichever is lower, up to 256 MiB.
-const STAGED_MAX: u64 = 256 << 20;
+/// Only speculative copies count here. A refusal uses the inline detiler.
 static STAGED: AtomicUsize = AtomicUsize::new(0);
-
-fn staged_cap() -> usize {
-    crate::host::available_physical_ram()
-        .into_iter()
-        .chain(crate::host::available_commit_headroom())
-        .min()
-        .map_or(0, |free| (free / 8).min(STAGED_MAX) as usize)
-}
 
 struct Snapshot(Vec<u8>);
 
 impl Snapshot {
     fn reserve(bytes: &[u8]) -> Option<Self> {
-        let cap = staged_cap();
+        let cap = crate::host::optional_copy_budget(crate::pipeline::avail_memory_headroom()) as usize;
+        Self::reserve_with_cap(bytes, cap)
+    }
+
+    fn reserve_with_cap(bytes: &[u8], cap: usize) -> Option<Self> {
         STAGED
             .fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes.len()).filter(|&next| next <= cap))
             .ok()?;
@@ -2423,6 +2444,17 @@ impl Drop for Snapshot {
         drop(std::mem::take(&mut self.0));
         STAGED.fetch_sub(len, Relaxed);
     }
+}
+
+#[test]
+fn pressure_does_not_discard_an_inflight_snapshot() {
+    let source = [0x5a; 64];
+    let held = Snapshot::reserve_with_cap(&source, 64).unwrap();
+    assert!(Snapshot::reserve_with_cap(&source, 0).is_none());
+    assert!(Snapshot::reserve_with_cap(&source, 64).is_none());
+    assert_eq!(held.0, source);
+    drop(held);
+    assert!(Snapshot::reserve_with_cap(&source, 64).is_some());
 }
 
 struct LoadedDetile {

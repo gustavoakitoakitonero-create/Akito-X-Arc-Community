@@ -23,6 +23,11 @@ fn arc_b580_queue_barriers() {
             .unwrap();
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
         let cl: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, ty, &alloc, None).unwrap();
+        for hash in ["214cae4f6e1ef745", "e622b718b6d9b057"] {
+            for wait in exposure_barriers(hash) {
+                record(&cl, std::slice::from_ref(wait), &[]);
+            }
+        }
         let mut tex: Option<ID3D12Resource> = None;
         dev.CreateCommittedResource(
             &D3D12_HEAP_PROPERTIES {

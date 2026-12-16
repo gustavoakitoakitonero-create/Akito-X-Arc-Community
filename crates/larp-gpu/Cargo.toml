@@ -36,6 +36,8 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [features]
+# QA core only. Never selected by default, no launcher or OS settings changed.
+arc-dred-compute = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.

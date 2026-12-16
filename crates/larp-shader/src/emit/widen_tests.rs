@@ -188,9 +188,8 @@ fn arc_permute_shader() {
     let mut out = zero;
     for i in 0..4 {
         let sh = s.m.i32(8 * (3 - i));
-        let t = s.m.bin(c, Bin::LShr, input, sh);
-        let ff = s.m.i32(255);
-        let byte = s.m.bin(c, Bin::And, t, ff);
+        let byte = super::lower::arc_byte(&mut s, c, input, sh,
+            std::env::var("LARP_ARC_UBFE").as_deref() == Ok("1"));
         let at = s.m.i32(8 * i);
         let byte = s.m.bin(c, Bin::Shl, byte, at);
         out = s.m.bin(c, Bin::Or, out, byte);

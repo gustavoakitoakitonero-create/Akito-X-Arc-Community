@@ -224,7 +224,7 @@ impl Config {
                     config.launch.subrender_workers = clamped;
                     dirty = true;
                 }
-                if config.launch.rt != "hardware" {
+                if !matches!(config.launch.rt.as_str(), "hardware" | "off") {
                     config.launch.rt = "hardware".into();
                     dirty = true;
                 }
@@ -532,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_rt_off_to_hardware() {
+    fn respects_explicit_rt_off_for_next_play() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("launcher-config.json"),
@@ -540,7 +540,9 @@ mod tests {
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
-        assert_eq!(loaded.launch.rt, "hardware");
+        assert_eq!(loaded.launch.rt, "off");
+        fs::write(dir.path().join("launcher-config.json"), r#"{"launch":{"rt":"unknown"}}"#).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().launch.rt, "hardware");
     }
 
     #[test]

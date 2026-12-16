@@ -13,15 +13,27 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_RANGE, ID3D12Resource};
 const SLOT: usize = 16; // three draw/dispatch words and an optional count
 const SLOTS: usize = 512;
 const LIST_LIMIT: usize = 96;
+pub(super) mod chain;
 mod counters;
 pub(crate) mod hdr;
 mod inputs;
 pub(crate) mod light;
+pub(crate) mod mesh_input;
 mod strips;
 mod tiles;
 pub(crate) mod uav;
+pub(crate) mod visibility;
 pub(crate) mod writers;
 static WINDOWS: OnceLock<Vec<u64>> = OnceLock::new();
+
+pub(crate) fn point_windows() -> &'static [u64] {
+    let _ = window();
+    WINDOWS.get().map(Vec::as_slice).unwrap_or_default()
+}
+
+pub(crate) fn point_owner(tex: &Arc<crate::resource::HostTexture>) -> usize {
+    strips::owner(tex)
+}
 
 pub(crate) fn window() -> Option<u64> {
     let windows = WINDOWS.get_or_init(|| {
@@ -48,6 +60,8 @@ pub(crate) fn window() -> Option<u64> {
 }
 
 struct Sample {
+    mesh: Option<Arc<mesh_input::Probe>>,
+    visibility: Option<String>,
     mask: Option<light::Probe>,
     window: u64,
     pipeline: Arc<str>,
@@ -83,6 +97,7 @@ impl Finish {
 }
 
 pub(super) struct Batch {
+    slot_bytes: usize,
     dest: ID3D12Resource,
     samples: Vec<Sample>,
 }
@@ -105,13 +120,16 @@ pub(crate) fn record(
     count: Option<(&ID3D12Resource, u64)>,
     first_target: Option<usize>,
     mut bound: Option<uav::Bindings>,
+    mesh: Option<Box<mesh_input::Probe>>,
+    context: impl FnOnce() -> String,
     table: impl FnOnce(u8) -> Option<u64>,
 ) -> Option<Finish> {
-    if !light::focused(p) {
+    let vis = crate::pipeline::arc_trace::visibility();
+    if vis && !visibility::selected(p) || !vis && !light::focused(p) {
         return None;
     }
     if max != 1
-        || kind > 2
+        || (kind > 2 && !(vis && kind == 10 && stride == 12 && !p.compute && !list.compute))
         || stride < 12
         || !valid(args, 12)
         || count.is_some_and(|c| !valid(c, 4))
@@ -139,15 +157,21 @@ pub(crate) fn record(
     let uavs = bound
         .filter(|b| b.window == window && probe.is_some())
         .map(|b| Arc::new(b.prepare(list)));
-    let strips = if kind == 0 && matches!(p.rects, crate::pipeline::host::RectMode::GeometryShader)
+    let strips = if (kind == 0
+        && matches!(p.rects, crate::pipeline::host::RectMode::GeometryShader))
+        || (kind == 10 && first_target.is_some() && visibility::strip_budget(window))
     {
         first_target.and_then(|t| strips::prepare(list, t))
     } else {
         None
     };
-    let (dest, offset, copies, stats) = {
+    let context = vis.then(context);
+    let (dest, offset, copies, stats, mesh) = {
         let mut deferred = list.deferred();
         if deferred.arc_args.is_none() {
+            if vis && !visibility::list_budget(window, p) {
+                return None;
+            }
             static LISTS: AtomicUsize = AtomicUsize::new(0);
             let n = LISTS.fetch_add(1, Ordering::Relaxed);
             if n >= LIST_LIMIT {
@@ -156,13 +180,17 @@ pub(crate) fn record(
                 }
                 return None;
             }
+            let slot_bytes = SLOT + if vis && mesh_input::enabled() && mesh_input::budget() {
+                mesh_input::EXTRA
+            } else { 0 };
             let Some(dest) = super::host()
-                .and_then(|h| h.read_back_buffer(Pool::Diagnostics, (SLOT * SLOTS) as u64))
+                .and_then(|h| h.read_back_buffer(Pool::Diagnostics, (slot_bytes * SLOTS) as u64))
             else {
                 tracing::warn!(window, "Arc args readback allocation failed");
                 return None;
             };
             deferred.arc_args = Some(Box::new(Batch {
+                slot_bytes,
                 dest,
                 samples: vec![],
             }));
@@ -189,7 +217,16 @@ pub(crate) fn record(
             }
             q
         });
+        let mesh: Option<Arc<mesh_input::Probe>> = mesh.and_then(|mut probe| {
+            (vis && kind == 10 && probe.accept(window, list.id(), batch.slot_bytes))
+                .then(|| Arc::from(probe))
+        });
+        if vis && kind == 10 && let Some(ms) = p.stages.first() {
+            chain::observe(list, &ms.shader.hash);
+        }
         batch.samples.push(Sample {
+            mesh: mesh.clone(),
+            visibility: context,
             mask: mask.clone(),
             uavs: uavs.clone(),
             tiles: probe,
@@ -206,7 +243,7 @@ pub(crate) fn record(
             counted: count.is_some(),
             rect: p.rects,
         });
-        (batch.dest.clone(), (i * SLOT) as u64, copies, stats)
+        (batch.dest.clone(), (i * batch.slot_bytes) as u64, copies, stats, mesh)
     };
     wait(list, Wait::CopyBefore);
     if let Some(copies) = copies {
@@ -220,6 +257,9 @@ pub(crate) fn record(
         if let Some((src, at)) = count {
             list.list.CopyBufferRegion(&dest, offset + 12, src, at, 4);
         }
+    }
+    if let Some(mesh) = mesh {
+        mesh.copy(list, &dest, offset + SLOT as u64);
     }
     wait(list, Wait::CopyAfter);
     if let Some(mask) = mask {
@@ -256,7 +296,7 @@ pub(super) fn landed(list: &HostList) {
     };
     let read = D3D12_RANGE {
         Begin: 0,
-        End: batch.samples.len() * SLOT,
+        End: batch.samples.len() * batch.slot_bytes,
     };
     let mut data = std::ptr::null_mut();
     // SAFETY: called only after the submission fence. This recording retains
@@ -269,22 +309,35 @@ pub(super) fn landed(list: &HostList) {
         if !data.is_null() {
             let mut coverage = tiles::Coverage::default();
             for (i, s) in batch.samples.iter().enumerate() {
-                let words = data.cast::<u8>().add(i * SLOT).cast::<u32>();
-                let enabled = !s.counted || words.add(3).read_unaligned() != 0;
-                let [a, b, c] = if enabled {
-                    [
-                        words.read_unaligned(),
-                        words.add(1).read_unaligned(),
-                        words.add(2).read_unaligned(),
-                    ]
-                } else {
-                    [0; 3]
-                };
+                let words = data.cast::<u8>().add(i * batch.slot_bytes).cast::<u32>();
+                if let Some(mesh) = &s.mesh {
+                    mesh.landed(list.id(), i, &s.stage, |j| {
+                        assert!(j < (batch.slot_bytes - SLOT) / 4);
+                        words.add(SLOT / 4 + j).read_unaligned()
+                    });
+                }
+                let count = s.counted.then(|| words.add(3).read_unaligned());
+                let enabled = count != Some(0);
+                let raw = [
+                    words.read_unaligned(),
+                    words.add(1).read_unaligned(),
+                    words.add(2).read_unaligned(),
+                ];
+                let [a, b, c] = if enabled { raw } else { [0; 3] };
+                if let Some(context) = &s.visibility {
+                    tracing::info!(window=s.window, list=list.id(), slot=i, kind=s.kind,
+                        count=?count, raw=?raw, enabled, sampled=s.strips.is_some(), context=%context,
+                        "Arc visibility arguments after fence");
+                    if let Some(probe) = &s.strips {
+                        probe.log_step(s.window, list.id(), i, "indirect_mesh", &s.pipeline);
+                    }
+                }
                 if let Some(mask) = &s.mask {
                     mask.log(s.window, list.id(), i, a, b);
                 }
                 if a != 0
                     && b != 0
+                    && s.kind != 10
                     && let Some(probe) = &s.strips
                 {
                     probe.log(s.window, list.id(), i, a, b, &s.stage);

@@ -53,6 +53,14 @@ const shifted='; a list stopped at command 178 of 391 (op 6); without SetMarker=
 const header=error+'host GPU device removed after 1 submissions sent ahead of 1 lists; breadcrumbs (done/count, list) '
 const legacy='; a list stopped at command 89 of 198 (op 6), commands 46..144 between its barriers:; command 88 (op 5): no marker; command 89 (op 6): no marker'
 const marked=header+'["178/391 Some(0)"]'+shifted
+test('one delimited fatal event with concurrent host reports preserves later evidence',()=>{
+  const rows=collectIncidents([build,fatal,error+'DRED at device removal flight line unavailable',fatal,fatal,build,fatal].join('\n'))
+  assert.equal(rows.length,2)
+  assert.equal(rows[0].line,2)
+  assert.deepEqual(rows[0].concurrentReports.map(r=>r.line),[4,5])
+  assert.equal(rows[0].concurrentReports[0].fallbackDred.flightLineAvailable,false)
+  assert.equal(rows[1].concurrentReports,undefined)
+})
 const parse=(...lines)=>collectIncidents([...lines,fatal].join('\r\n'))[0]
 test('arc grid labels retain the exact DRED match and reject conflicting shader IDs',()=>{
   const extra=' cs=cafe1234 guest_group=8x8x1 replaced=false fallback=false stores_images=true counted_in_threads=false'

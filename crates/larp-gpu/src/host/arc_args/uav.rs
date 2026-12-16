@@ -3,6 +3,7 @@
 //! table again, infer a view from a shader hash, or request a new host copy.
 use super::{Arc, HostList, HostPipeline, OnceLock, strips, tiles};
 use crate::resource::HostTexture;
+use crate::arc_bench::rgb::pixels::field;
 use std::cell::RefCell;
 
 const MAX_BOUND: usize = 12;
@@ -13,10 +14,13 @@ pub(crate) fn enabled() -> bool {
         std::env::var("LARP_ARC_TILE_UAV").as_deref() == Ok("1")
             || super::hdr::enabled()
             || super::light::enabled()
+            || field::on()
     })
 }
 
 pub(crate) struct Bindings {
+    motion: Option<usize>,
+    pub(super) reflection: bool,
     pub(super) writes: Vec<super::writers::Region>,
     buffers_only: bool,
     pub(super) inputs: super::inputs::Inputs,
@@ -43,7 +47,13 @@ pub(crate) fn collect(
     p: &HostPipeline,
     bind: impl FnOnce() -> bool,
 ) -> (bool, Option<Bindings>) {
-    let active = super::window().filter(|_| {
+    let active = super::window().or_else(|| {
+        if p.compute { crate::arc_bench::rgb::pixels::surface::recording() } else { None }
+    }).filter(|_| {
+        if p.compute && field::on() { return true; }
+        if super::hdr::miss(p) {
+            return true;
+        }
         if super::light::enabled() {
             return super::light::focused(p) || (p.compute && super::writers::enabled());
         }
@@ -59,6 +69,8 @@ pub(crate) fn collect(
         return (bind(), None);
     };
     let _scope = Scope(BIND.replace(Some(Bindings {
+        motion: None,
+        reflection: super::hdr::miss(p),
         writes: Vec::new(),
         buffers_only: !super::light::focused(p),
         inputs: Default::default(),
@@ -69,7 +81,11 @@ pub(crate) fn collect(
         mask: None,
     })));
     let ok = bind();
-    (ok, BIND.take())
+    let result = BIND.take();
+    if ok && p.compute && let Some(owner) = result.as_ref().and_then(|b| b.motion) {
+        field::compute(list, p, window, owner);
+    }
+    (ok, result)
 }
 
 pub(super) fn writer(list: &HostList, region: super::writers::Region) {
@@ -119,10 +135,46 @@ pub(crate) fn note(list: &HostList, copy: &Arc<HostTexture>) {
     BIND.with_borrow_mut(|active| {
         if let Some(bindings) = active
             && bindings.list == list.id()
+            && bindings.motion.is_none() && field::on()
+        {
+            bindings.motion = field::bound(copy);
+        }
+        if let Some(bindings) = active
+            && bindings.list == list.id()
+            && !bindings.reflection
             && !bindings.buffers_only
             && copy.rest().is_none()
         {
             bindings.overflow |= !remember(&mut bindings.owners, copy);
+        }
+    });
+}
+
+/// Check the staged word that was actually passed to this dispatch. A
+/// descriptor reused since table construction is not evidence of its owner.
+pub(crate) fn miss_binding(
+    list: &HostList, handle: u64, word: u32, live: &crate::descriptor::stage::Live,
+    layer: Option<u32>,
+) {
+    use crate::descriptor::{self, stage, View};
+    BIND.with_borrow_mut(|active| {
+        let Some(b) = active.as_mut().filter(|b| b.reflection && b.list == list.id()) else { return };
+        let Some(r) = descriptor::staged_record(handle) else { return };
+        let Some(t) = stage::find(&r, live) else { return };
+        if word == 0 || t.index() != word ||
+            !matches!(t.view(), View::Unordered(..) | View::Placed(true, ..)) {
+            return;
+        }
+        let Some(side) = t.texture().map(|t| &t.side) else { return };
+        let Some(copy) = side.copy.as_ref() else { return };
+        if side.cast || side.twin.is_some() || copy.rest().is_some() { return; }
+        // SAFETY: the checked staged record retains this host texture.
+        let d = unsafe { copy.texture.GetDesc() };
+        tracing::info!(window=b.window, list=list.id(), epoch=list.indirect_epoch(), ?layer,
+            word, generation=r.generation, owner=strips::owner(copy), width=d.Width, height=d.Height,
+            format=d.Format.0, "Arc miss declared u1+104");
+        if d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT {
+            b.overflow |= !remember(&mut b.owners, copy);
         }
     });
 }

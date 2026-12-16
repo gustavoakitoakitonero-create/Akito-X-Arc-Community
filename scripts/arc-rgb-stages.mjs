@@ -7,15 +7,17 @@ import {pathToFileURL} from 'node:url'
 const stages=['input','output','scene','before']
 const empty=fn=>Object.fromEntries(stages.map(k=>[k,fn()]))
 const check=(ok,why)=>{if(!ok)throw Error(why)}
-function parse(line){
+function parse(line,upper){
   const v=Object.fromEntries([...line.matchAll(/\b(\w+)="?(\w+)/g)].map(m=>m.slice(1)))
-  check(stages.includes(v.stage)&&/^[a-f0-9]{864}$/i.test(v.rgb),'bad RGB record')
+  const bands=upper?1:3
+  check(stages.includes(v.stage)&&v.rgb?.length===288*bands&&/^[a-f0-9]+$/i.test(v.rgb),'bad RGB record')
   for(const k of ['clock','pair','width','height','format','bad','black','green','short']){
     check(/^\d+$/.test(v[k])&&Number.isSafeInteger(+v[k]),'bad '+k)
     v[k]=+v[k]
   }
   check(v.width>=24&&v.height>0&&v.clock>0&&(v.stage==='scene')===(v.pair===0)
-    &&v.black+v.green+v.bad<=3*v.width&&v.short<=v.width,'bad sample')
+    &&v.black+v.green+v.bad<=bands*v.width&&v.short<=v.width,'bad sample')
+  if(upper)check(v.stage!=='scene'&&v.y===String(Math.floor(v.height/16)),'bad upper row')
   v.id=v.pair||v.clock
   v.layout=[v.width,v.height,v.format].join('/')
   v.tiles=v.rgb.match(/.{12}/g).map(s=>s.match(/.{4}/g).map(h=>parseInt(h,16)))
@@ -23,9 +25,17 @@ function parse(line){
 }
 function signals(a,b,c){
   if(!a||!b||!c||a.layout!==b.layout||c.layout!==b.layout||a.bad||b.bad||c.bad)return
-  const dark=[],green=[],tint=[]
+  // Late diagnostic windows have contiguous pair IDs even across long gaps.
+  if(b.clock<a.clock||c.clock<b.clock||b.clock-a.clock>1||c.clock-b.clock>1)return
+  const dark=[],green=[],tint=[],brightGreen=[]
   b.tiles.forEach(([r,g,u],i)=>{
     const x=a.tiles[i],z=c.tiles[i],min=Math.min(Math.max(...x),Math.max(...z))
+    // A bright sky may change exposure or saturate between adjacent samples.
+    // Flag a transient switch of dominant channel independently of luminance.
+    // This is a candidate for visual review, separate from the dim-green test.
+    const blueOrWhite=([r,g,b])=>b>=4096&&b>=r&&b>=g
+    if(g>1536&&10*g>11*Math.max(r,u)&&blueOrWhite(x)&&blueOrWhite(z))
+      brightGreen.push(i)
     if(x.some((v,j)=>Math.abs(v-z[j])>Math.max(100,min*.2)))return
     if(min>=240&&Math.max(r,g,u)<=min*.35)dark.push(i)
     const excess=([r,g,b])=>g-2*Math.max(r,b)
@@ -36,7 +46,7 @@ function signals(a,b,c){
        excess([r,g,u])-Math.max(excess(x),excess(z))>128)green.push(i)
   })
   const exceeds=(key,n)=>b[key]-Math.max(a[key],c[key])>=n
-  return {dark,green,tint,greenSpike:exceeds('green',Math.max(6,b.width*.02)),shortSpike:exceeds('short',4)}
+  return {dark,green,tint,brightGreen,greenSpike:exceeds('green',Math.max(6,b.width*.02)),shortSpike:exceeds('short',4)}
 }
 const cluster=xs=>xs.some((x,i)=>x%24<21&&xs[i+3]===x+3)
 function readOrder(line){
@@ -62,7 +72,9 @@ function orderSummary(map,records){
   }
   return s
 }
-export function analyze(log){
+export function analyze(log,band='rows'){
+  check(band==='rows'||band==='upper','unknown band')
+  const upper=band==='upper'
   const records=empty(()=>new Map()),duplicates=empty(()=>0)
   const order={input:new Map(),output:new Map(),before:new Map()}
   for(const line of log.split('\n')){
@@ -72,8 +84,8 @@ export function analyze(log){
       m.set(o.pair,m.has(o.pair)?null:o)
       continue
     }
-    if(!line.includes('Arc RGB rows'))continue
-    const v=parse(line.replace(/\x1b\[[\d;]*m/g,''))
+    if(!line.includes('Arc RGB '+band+' '))continue
+    const v=parse(line.replace(/\x1b\[[\d;]*m/g,''),upper)
     const map=records[v.stage]
     if(map.has(v.id)){duplicates[v.stage]++;map.set(v.id,null)}
     else map.set(v.id,v)
@@ -82,7 +94,7 @@ export function analyze(log){
   for(const stage of stages){
     const map=records[stage],p=pulses[stage]
     const s=summary[stage]={samples:0,duplicates:duplicates[stage],layouts:{},bad:0,maxGreen:0,maxShort:0,
-      compared:0,dark:0,green:0,tint:0,short:0}
+      compared:0,dark:0,green:0,tint:0,brightGreen:0,short:0}
     for(const [id,v] of map){
       if(!v)continue
       s.samples++;s.layouts[v.layout]=(s.layouts[v.layout]??0)+1;s.bad+=v.bad
@@ -92,10 +104,12 @@ export function analyze(log){
       s.compared++;p.set(id,q)
       const dark=cluster(q.dark),green=cluster(q.green)||q.greenSpike||cluster(q.tint)
       if(cluster(q.tint))s.tint++
+      const bright=cluster(q.brightGreen)
+      if(bright)s.brightGreen++
       if(dark)s.dark++
       if(green)s.green++
       if(q.shortSpike)s.short++
-      if(dark||green||q.shortSpike)events.push({stage,id,clock:v.clock,black:v.black,greenPixels:v.green,
+      if(dark||green||bright||q.shortSpike)events.push({stage,id,clock:v.clock,black:v.black,greenPixels:v.green,
         runs:v.short,...q})
     }
   }
@@ -148,12 +162,12 @@ export function analyze(log){
     if((p.greenSpike||q.greenSpike||changed)&&bracket.examples.length<24)
       bracket.examples.push({id,clock:a.clock,changed,before:a.green,after:b.green})
   }
-  return {sha256:createHash('sha256').update(log).digest('hex'),summary,orders,bracket,pairs,compared,sharedDark,outputOnlyDark,
+  return {band,sha256:createHash('sha256').update(log).digest('hex'),summary,orders,bracket,pairs,compared,sharedDark,outputOnlyDark,
     events:events.sort((a,b)=>a.clock-b.clock)}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
-  const [src,dst]=process.argv.slice(2)
-  const r=analyze(fs.readFileSync(src,'utf8'))
+  const [src,dst,band]=process.argv.slice(2)
+  const r=analyze(fs.readFileSync(src,'utf8'),band)
   fs.writeFileSync(dst,JSON.stringify(r)+'\n',{flag:'wx'})
   console.log({...r,events:r.events.length})
 }

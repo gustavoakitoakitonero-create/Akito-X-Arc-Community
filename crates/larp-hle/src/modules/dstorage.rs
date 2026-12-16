@@ -502,6 +502,26 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+// Adapted from vanya890, LarpCity PR 6557, ac0bc8bb (GPL-3.0-or-later).
+// Preserve the local RAM/E-core cap and NORMAL default. Auto is opt-in.
+fn stream_policy(request: Option<&str>, priority: Option<&str>, cpus: usize, base: usize) -> (usize, i32) {
+    let workers = match request.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("auto") => (cpus / 4).clamp(2, 8).min(base.max(1)),
+        s => s.and_then(|n| n.parse::<usize>().ok()).map_or(base.max(1), |n| n.clamp(1, 64)),
+    };
+    let priority = priority.and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0).clamp(-2, 2);
+    (workers, priority)
+}
+
+#[test]
+fn stream_auto_preserves_caps_and_default_priority() {
+    assert_eq!(stream_policy(None, None, 16, 12), (12, 0));
+    assert_eq!(stream_policy(Some(" AUTO "), Some("-1"), 16, 12), (4, -1));
+    assert_eq!(stream_policy(Some("auto"), Some("-3"), 64, 4), (4, -2));
+    assert_eq!(stream_policy(Some("auto"), Some("9"), 1, 1), (1, 2));
+    assert_eq!(stream_policy(Some("0"), Some("invalid"), 8, 6), (1, 0));
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -530,26 +550,22 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let ecores = crate::modules::placement::background_ecores_count();
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+        let asked = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|n| n.trim().parse::<usize>().ok())
-            .map_or_else(
-                || {
-                    let base = dstorage_workers_for(total_ram_gib(), parallelism);
-                    if ecores >= 4 { base.min(ecores) } else { base }
-                },
-                |n| n.clamp(1, 64),
-            );
+            .ok();
+        let base = dstorage_workers_for(total_ram_gib(), parallelism);
+        let base = if ecores >= 4 { base.min(ecores) } else { base };
+        let (workers, priority) = stream_policy(asked.as_deref(),
+            std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(), parallelism, base);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, priority))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, requested = workers, priority, base, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -582,18 +598,18 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, priority: i32) {
     let mut scratch = WorkerRead::new(std::env::var("LARP_ARC_READ_REUSE").as_deref() == Ok("1"));
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
+    // SAFETY: only this decompression worker, NORMAL unless explicitly configured.
     unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
+        if windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
-        );
+            priority,
+        ) == 0 {
+            tracing::warn!(priority, "dstorage: worker priority request failed");
+        }
     }
     let mut lanes = scheduler.lock();
     loop {

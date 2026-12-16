@@ -43,6 +43,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
+    fn arc_d3d12ma_fresh_spare(enabled: i32);
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
@@ -129,6 +130,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                    // Opt-in, same number of pooled bytes, no extra references.
+                    let fresh = host.is_arc_b580()
+                        && std::env::var("LARP_ARC_FRESH_SPARE").as_deref() == Ok("1");
+                    arc_d3d12ma_fresh_spare(i32::from(fresh));
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator { raw: allocator, block })
@@ -317,6 +322,44 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "B580, fresh process per policy, 16/32 MiB texture blocks, D3D12 debug"]
+    fn arc_fresh_texture_spare() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        use windows::core::Interface;
+        let host = crate::host::host().unwrap();
+        assert!(host.is_arc_b580());
+        let info: ID3D12InfoQueue = host.device.cast().unwrap();
+        let fresh = std::env::var("LARP_ARC_FRESH_SPARE").as_deref() == Ok("1");
+        let mib: u64 = std::env::var("LARP_TEX_BLOCK_MB").unwrap().parse().unwrap();
+        assert!(matches!(mib, 16 | 32));
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 2048, Height: 96 * mib as u32,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
+        };
+        let alloc = || texture(host, &desc, D3D12_RESOURCE_STATE_COMMON).unwrap();
+        // A third live texture must never become a spare candidate.
+        let (a, b, live) = (alloc(), alloc(), alloc());
+        let (first, second, third) = (heap_of(&a).unwrap(), heap_of(&b).unwrap(), heap_of(&live).unwrap());
+        assert_ne!(first, second);
+        assert_ne!(first, third);
+        assert_ne!(second, third);
+        assert_eq!(blocks().unwrap()[0], 3);
+        drop(a);
+        drop(b);
+        assert_eq!(blocks().unwrap()[0], 2);
+        let next = alloc();
+        assert_eq!(heap_of(&next), Some(if fresh { second } else { first }));
+        assert_eq!(heap_of(&live), Some(third));
+        assert_eq!(blocks().unwrap()[0], 2);
+        drop((live, next));
+        assert_eq!(blocks().unwrap()[..2], [1, mib << 20]);
+        // SAFETY: live debug device, no submissions in this allocation test.
+        assert_eq!(unsafe { info.GetNumStoredMessages() }, 0);
+        println!("B580 fresh={fresh} live_untouched=true spare_count=1 spare_mib={mib} debug_messages=0");
+    }
 
     // LarpCity PR #5691: heap compaction.
     #[test]

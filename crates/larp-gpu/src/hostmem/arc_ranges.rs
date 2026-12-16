@@ -8,7 +8,9 @@ use std::num::NonZeroU64;
 use std::sync::{Mutex, OnceLock};
 
 const LIVE: usize = 32768;
-const HISTORY: usize = 65536;
+// PID 12096 had already retired 70,843 buffers at removal. Keep a
+// bounded metadata-only history, never a reference to a heap or resource.
+const HISTORY: usize = 98304;
 static WATCH: OnceLock<Mutex<Book>> = OnceLock::new();
 #[cfg(test)]
 static BYPASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -27,6 +29,10 @@ pub(crate) enum Kind {
     Committed,
     Placed,
     BackingHeap,
+    // A reservation says nothing about mapped tiles. Alias ranges intentionally
+    // overlap a backing allocation and have an independent object lifetime.
+    Reserved,
+    Alias,
 }
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -35,6 +41,9 @@ struct Entry {
     width: u64,
     pool: Pool,
     kind: Kind,
+    // Opaque same-session identity only. Heap pointers can be recycled.
+    heap: usize,
+    offset: u64,
     born: u64,
     born_frame: u64,
     released: Option<(u64, u64)>,
@@ -107,6 +116,8 @@ impl Book {
             width,
             pool,
             kind,
+            heap: 0,
+            offset: 0,
             born: crate::host::started(),
             born_frame: crate::frame::current(),
             released: None,
@@ -167,6 +178,17 @@ pub(crate) fn track(
     width: u64,
     kind: Kind,
 ) -> Option<Ticket> {
+    linked(pool, resource, width, kind, 0, 0)
+}
+
+pub(crate) fn linked(
+    pool: Pool,
+    resource: &ID3D12Resource,
+    width: u64,
+    kind: Kind,
+    heap: usize,
+    offset: u64,
+) -> Option<Ticket> {
     #[cfg(test)]
     if BYPASS.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -174,7 +196,12 @@ pub(crate) fn track(
     let w = WATCH.get()?;
     // SAFETY: caller owns a live buffer. Never call the API while holding the book.
     let va = unsafe { resource.GetGPUVirtualAddress() };
-    w.lock().ok()?.add(va, width, pool, kind).map(Ticket)
+    let mut book = w.lock().ok()?;
+    let id = book.add(va, width, pool, kind)?;
+    let entry = book.live[id.get() as u16 as usize].as_mut()?;
+    entry.heap = heap;
+    entry.offset = offset;
+    Some(Ticket(id))
 }
 pub(crate) fn cancel(ticket: &Option<Ticket>) {
     if let Some(t) = ticket
@@ -205,8 +232,22 @@ pub(crate) fn report(out: &mut impl Write, va: u64) -> io::Result<()> {
 }
 
 fn snapshot(w: &Mutex<Book>, out: &mut impl Write, va: u64) -> io::Result<()> {
-    let Ok(book) = w.try_lock() else {
-        return writeln!(out, "va_watch unavailable");
+    // PID 23384 lost the entire VA snapshot to an unavailable registry.
+    // Removal path only. Never park waiting for a thread that may itself
+    // be processing device removal. A poisoned book must not be queried.
+    let mut attempts = 0;
+    let start = std::time::Instant::now();
+    let book = loop {
+        match w.try_lock() {
+            Ok(b) => break b,
+            Err(std::sync::TryLockError::WouldBlock)
+                if attempts < 16 && start.elapsed().as_micros() < 250 =>
+            {
+                attempts += 1;
+                std::thread::yield_now();
+            }
+            Err(_) => return writeln!(out, "va_watch unavailable"),
+        }
     };
     let [seen, live, recent, missed, evicted] = book.counts();
     // Independent hypothesis only. Never change a VA consumed by the GPU.
@@ -256,8 +297,8 @@ fn snapshot(w: &Mutex<Book>, out: &mut impl Write, va: u64) -> io::Result<()> {
         for (e, relation) in hits.into_iter().chain(near) {
             writeln!(
                 out,
-                "va_candidate domain={domain} state={state} relation={relation} id={} kind={:?} pool={:?} base={:#x} width={:#x} born_frame={} born_started={} release_started_finished={:?}",
-                e.id, e.kind, e.pool, e.base, e.width, e.born_frame, e.born, e.released
+                "va_candidate domain={domain} state={state} relation={relation} id={} kind={:?} pool={:?} base={:#x} width={:#x} heap_key={:#x} heap_offset={:#x} born_frame={} born_started={} release_started_finished={:?}",
+                e.id, e.kind, e.pool, e.base, e.width, e.heap, e.offset, e.born_frame, e.born, e.released
             )?;
         }
     }
@@ -320,6 +361,59 @@ mod tests {
         assert!(text.contains("domain=hypothesis_sign48 state=live relation=byte"));
         assert_eq!(text.matches("va_candidate ").count(), 9);
         assert!(text.contains("overlaps=40"));
+    }
+
+    #[test]
+    #[ignore = "physical Arc B580, run in its own test process"]
+    fn arc_virtual_alias_b580() {
+        use crate::sparse::{Class, Sparse};
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+        let h = crate::host::host().unwrap();
+        assert!(h.is_arc_b580());
+        enable();
+        let tile = 65536;
+        let used = || super::super::BYTES[Pool::Copies as usize][super::super::Place::Card as usize]
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let before = used();
+        let a = h.owned_title_buffer_reserved(2 * tile).unwrap();
+        let geom = Sparse::new(2 * tile, tile, D3D12_RESOURCE_STATE_COMMON, Class::Geometry).unwrap();
+        let (first, heap) = h.uav_buffer_in_heap(Pool::Copies, 2 * tile).unwrap();
+        let alias = h.owned_title_buffer(tile, Some((&heap, tile))).unwrap();
+        assert_eq!(used(), before + 2 * tile);
+        let id = |r: &ID3D12Resource, k, n| {
+            // SAFETY: live buffers. Never dereference an unmapped reservation.
+            let va = unsafe { r.GetGPUVirtualAddress() };
+            let b = WATCH.get().unwrap().lock().unwrap();
+            b.live.iter().flatten().find(|e| e.base == va && e.kind == k && e.width == n).unwrap().id
+        };
+        let reserved = id(&a, Kind::Reserved, 2 * tile);
+        let sparse = id(geom.resource(), Kind::Reserved, 2 * tile);
+        let backing = id(&first, Kind::BackingHeap, 2 * tile);
+        let view = id(&alias, Kind::Alias, tile);
+        {
+            let b = WATCH.get().unwrap().lock().unwrap();
+            let owner = b.find(backing).unwrap();
+            let placed = b.find(view).unwrap();
+            assert_ne!(owner.heap, 0);
+            assert_eq!(owner.heap, placed.heap);
+            assert_eq!((owner.offset, placed.offset), (0, tile));
+        }
+        let retained = alias.clone();
+        drop((a, geom, alias));
+        {
+            let b = WATCH.get().unwrap().lock().unwrap();
+            assert!(b.find(reserved).is_none() && b.find(sparse).is_none());
+            assert!(b.find(view).is_some() && b.find(backing).is_some());
+        }
+        drop(retained);
+        {
+            let b = WATCH.get().unwrap().lock().unwrap();
+            assert!(b.find(view).is_none() && b.find(backing).is_some());
+        }
+        drop((first, heap));
+        assert_eq!(used(), before);
+        assert_eq!(h.log_messages(), None);
+        println!("B580: two reservations, heap and alias retire independently, physical charge 131072 -> 0");
     }
 
     #[test]

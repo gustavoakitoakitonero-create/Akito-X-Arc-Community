@@ -1,4 +1,4 @@
-# Akito X Arc Community 01 — VODKA by skuza and contributors. Fork changes made on December 12–13, 2026.
+# Akito X Arc Community 02 — VODKA by skuza and contributors. Fork changes made on December 12–16, 2026.
 The following are historical upstream credits. References to other distributions do not describe the files included in this kit.
 ## License and credits
 

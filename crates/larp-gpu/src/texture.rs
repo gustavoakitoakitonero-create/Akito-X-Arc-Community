@@ -45,6 +45,11 @@ fn alias_direct_enabled() -> bool {
 static ALIAS_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
 static ALIAS_STAGED_HITS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+pub(crate) fn alias_copy_counts() -> [u64; 2] {
+    [ALIAS_DIRECT_HITS.load(Ordering::Relaxed), ALIAS_STAGED_HITS.load(Ordering::Relaxed)]
+}
+
 /// Returns a typeless format-family tag for DXGI formats that D3D12 allows
 /// direct `CopyResource` between (same family => bit-compatible direct copy).
 fn dxgi_typeless_family(f: DXGI_FORMAT) -> Option<u8> {
@@ -161,33 +166,39 @@ unsafe impl Send for Through {}
 unsafe impl Sync for Through {}
 
 /// The copy plans of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
+struct CachedPlan {
+    // A different source may require different footprints, even for the
+    // same placed view. Weak prevents address reuse without retaining the GPU resource.
+    source: std::sync::Weak<crate::resource::HostTexture>,
+    plan: Arc<AliasPlan>,
+}
+static THROUGH: Mutex<Option<HashMap<usize, CachedPlan>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer (the host copies between
-/// two formats of one texel width in no other way). Recorded the first time
-/// the list reads the view
-/// and again whenever the list used `source` in another way since (wrote
-/// it).
+/// layer are copied directly for compatible formats, otherwise through
+/// a buffer. A different source, or a write to either texture, invalidates
+/// the previous copy even if another read intervened.
 /// False if the copy cannot be made: the view shows what `placed`'s own
 /// host copy holds.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(view), Some(origin)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    let (to, from) = (&view.texture, &origin.texture);
     let Some(host) = host() else { return false };
     let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
-            Some(plan) => plan.clone(),
+        let cache = |plan| CachedPlan { source: Arc::downgrade(&origin), plan };
+        match map.get(&(placed as usize)).filter(|v| v.source.as_ptr() == Arc::as_ptr(&origin)) {
+            Some(found) => found.plan.clone(),
             None => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
@@ -202,7 +213,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         "alias copies: using direct CopyResource (LARP_ALIAS_DIRECT)"
                     );
                     let plan = Arc::new(AliasPlan::Direct);
-                    map.insert(placed as usize, plan.clone());
+                    map.insert(placed as usize, cache(plan.clone()));
                     plan
                 } else {
                     // Levels times layers (a volume's slices are one part).
@@ -278,24 +289,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         buffer,
                         parts: of_written.into_iter().zip(of_read).collect(),
                     }));
-                    map.insert(placed as usize, plan.clone());
+                    map.insert(placed as usize, cache(plan.clone()));
                     plan
                 }
             }
         }
     };
-    let first = list.first_use(placed as usize);
-    // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
-    // a layout shaders read it in, which holds a copy's read
-    // (`crate::barriers`); the view's own texture is one the title does
-    // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
-        return true;
-    }
-    crate::list::uses(list, placed, COPY_DEST);
+    list.uses(source, &origin, COPY_SOURCE);
+    let Some(revision) = list.alias_pending(&view, &origin) else { return true };
+    list.uses(placed, &view, COPY_DEST);
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
@@ -305,6 +307,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             // SAFETY: an open list and live compatible resources (`from` is in
             // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
             unsafe { list.list.CopyResource(to, from) };
+            list.alias_recorded(&view, &origin, revision);
             return true;
         }
         AliasPlan::Through(through) => {
@@ -365,7 +368,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 crate::host::heap_kind(&through.buffer),
                 side(to),
                 through.parts.len(),
-                if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
+                "new or modified texture"
             ),
         );
     }
@@ -388,6 +391,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    list.alias_recorded(&view, &origin, revision);
     true
 }
 

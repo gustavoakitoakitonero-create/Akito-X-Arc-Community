@@ -94,15 +94,74 @@ pub(crate) struct Recorder {
 
 // Diagnostic sampling on a scripted path must never take over the pad.
 // Same warmup, visibility and generation checks as Shift+F9.
-fn scene_at() -> Option<u64> {
+// The first cold cache may render thousands of menu frames while input
+// is held. The input clock counts waits, the scene clock counts Presents.
+// Publish a Present origin only after the scripted route is accepted.
+static STORY_ORIGIN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn relative_clock() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_ARC_ROUTE_CLOCK").as_deref() == Ok("1")
+        && std::env::var("LARP_ARC_ROUTE_READY").as_deref() == Ok("1"))
+}
+
+pub fn story_capture_start() {
+    if relative_clock() {
+        let origin = crate::queue::presented();
+        STORY_ORIGIN.store(origin, Ordering::Release);
+        tracing::info!(origin, "Arc: route capture origin in title Presents");
+    }
+}
+
+pub fn story_capture_cancel() {
+    if relative_clock() && STORY_ORIGIN.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
+        CANCELLED.store(true, Ordering::Release);
+    }
+}
+
+fn target_frame(start: u64, relative: bool, origin: u64) -> Option<u64> {
+    if relative { origin.checked_add(start) } else { Some(start) }
+}
+
+pub(crate) fn story_offset(n: u64) -> Option<u64> {
+    if !relative_clock() { return None; }
+    n.checked_sub(STORY_ORIGIN.load(Ordering::Acquire)).filter(|&v| v != 0)
+}
+
+// Pool dimensions are process-wide. Resolve their configuration even
+// before a cold start accepts input. Only the trigger depends on the origin.
+fn configured_scene() -> Option<u64> {
     static START: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *START.get_or_init(|| {
-        std::env::var("LARP_ARC_SCENE_AT")
-            .ok()?
-            .parse()
-            .ok()
-            .filter(|n| *n > 0)
+        std::env::var("LARP_ARC_SCENE_AT").ok()?.parse().ok().filter(|n| *n > 0)
     })
+}
+
+fn scene_at() -> Option<u64> {
+    target_frame(configured_scene()?, relative_clock(), STORY_ORIGIN.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires isolated process with explicit QA capture profile"]
+fn arc_route_arms_rgb_before_input() {
+    assert!(relative_clock());
+    assert_eq!(scene_at(), None);
+    assert!(scene::row_light() && rgb::enabled());
+    story_capture_start();
+    assert_eq!(scene_at(), Some(5190));
+    assert_eq!(story_offset(5), Some(5));
+    story_capture_cancel();
+    assert_eq!(scene_at(), None);
+    assert!(scene::row_light() && rgb::enabled());
+}
+
+#[test]
+fn arc_cold_pipeline_wait_does_not_consume_the_scene_window() {
+    assert_eq!(target_frame(5750, false, u64::MAX), Some(5750));
+    assert_eq!(target_frame(5750, true, u64::MAX), None);
+    assert_eq!(target_frame(5750, true, 16500), Some(22250));
+    assert_eq!(target_frame(5750, true, u64::MAX - 1), None);
 }
 
 struct Run {

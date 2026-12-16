@@ -34,6 +34,7 @@ enum Mode {
     Trim,
     Small,
     Both,
+    Adaptive,
 }
 
 pub(super) fn track_idle() -> bool {
@@ -58,6 +59,7 @@ fn policy() -> Option<Mode> {
             Ok("trim") => Some(Mode::Trim),
             Ok("small") => Some(Mode::Small),
             Ok("both") => Some(Mode::Both),
+            Ok("adaptive") | Err(std::env::VarError::NotPresent) => Some(Mode::Adaptive),
             _ => None,
         }
     })
@@ -65,6 +67,41 @@ fn policy() -> Option<Mode> {
 
 fn pressure(previous: bool, commit: u64, ram: u64) -> bool {
     commit.min(ram) < if previous { 10 << 30 } else { 8 << 30 }
+}
+
+// One sample per sweep. Never query the OS under a pager or texture lock.
+// Lower only *optional* retention; required allocations follow the normal path.
+static RETENTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Retention {
+    pub(crate) copies: u64,
+    pub(crate) mips: u64,
+    pub(crate) idle_ms: u64,
+    pub(crate) arena: u64,
+}
+
+fn limits(level: u8) -> Retention {
+    match level {
+        2 => Retention { copies: 0, mips: 32 << 20, idle_ms: 2_000, arena: 0 },
+        1 => Retention { copies: 64 << 20, mips: 128 << 20, idle_ms: 5_000, arena: 32 << 20 },
+        _ => Retention { copies: u64::MAX, mips: u64::MAX, idle_ms: 10_000, arena: u64::MAX },
+    }
+}
+
+pub(crate) fn retention() -> Retention {
+    limits(RETENTION.load(Relaxed))
+}
+
+fn retention_level(old: u8, surplus: u64) -> u8 {
+    let mib = surplus >> 20;
+    if mib < 1536 || (old == 2 && mib < 2560) {
+        2
+    } else if mib < 4096 || (old != 0 && mib < 5120) {
+        1
+    } else {
+        0
+    }
 }
 
 fn trim(now: u64) -> [u64; 3] {
@@ -95,7 +132,12 @@ fn trim(now: u64) -> [u64; 3] {
 pub(crate) fn trim_pc_worker() {
     if LOW.load(Relaxed) && track_idle() {
         let begin = std::time::Instant::now();
-        let bytes = trim(crate::host::now_ms());
+        let now = crate::host::now_ms();
+        let limits = retention();
+        if limits.copies == 0 {
+            crate::ownedslab::trim_idle(now, limits.idle_ms);
+        }
+        let bytes = trim(now);
         if bytes != [0; 3] {
             tracing::info!(
                 upload_bytes = bytes[0],
@@ -113,15 +155,85 @@ pub(crate) fn trim_pc_worker() {
     }
 }
 
-// Called by the existing once-per-second sweep, never per frame or allocation.
-pub(crate) fn sample_pc_pressure() {
+// One process-lifetime watcher, like the singleton host. No device reference,
+// frame/fence wait, DXGI call or GPU retirement on this thread.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+const PERIOD: std::time::Duration = std::time::Duration::from_millis(500);
+
+pub(crate) fn start_pc_pressure() {
+    // Unit/physical tests manipulate process-global policy in isolation.
+    if cfg!(test) {
+        return;
+    }
+    spawn_pressure_watcher();
+}
+
+fn spawn_pressure_watcher() {
+    if WATCHING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let result = std::thread::Builder::new().name("arc-host-pressure".into()).spawn(|| {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                WATCHING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = Reset;
+        // create() has not yet published HOST when it starts this thread.
+        while crate::host::initialized_arc_b580().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if policy().is_none() {
+            return;
+        }
+        crate::hostmem::arc_commit::start();
+        tracing::info!(period_ms = PERIOD.as_millis() as u64, "Arc independent memory watcher");
+        loop {
+            sample_pc_pressure();
+            std::thread::sleep(PERIOD);
+        }
+    });
+    if let Err(error) = result {
+        WATCHING.store(false, std::sync::atomic::Ordering::Release);
+        tracing::warn!(%error, "Arc memory watcher unavailable, using submission fallback");
+    }
+}
+
+pub(crate) fn fallback_pc_pressure() {
+    if !WATCHING.load(std::sync::atomic::Ordering::Acquire) {
+        sample_pc_pressure();
+    }
+}
+
+fn sample_pc_pressure() {
     let Some(mode) = policy() else { return };
     TRACK.store(mode != Mode::Small, Relaxed);
+    #[cfg(test)]
+    if let Some((commit, ram)) = *REPLAY.lock().unwrap() {
+        apply_pc_pressure(mode, commit, ram);
+        return;
+    }
     let Some((commit, ram)) = crate::pipeline::avail_memory_headroom() else {
         return;
     };
+    apply_pc_pressure(mode, commit, ram);
+}
+
+fn apply_pc_pressure(mode: Mode, commit: u64, ram: u64) {
     let before = LOW.load(Relaxed);
-    let low = pressure(before, commit, ram);
+    let low = if mode == Mode::Adaptive {
+        let prior = RETENTION.load(Relaxed);
+        let level = retention_level(prior, crate::pressure::sweep(commit, ram));
+        RETENTION.store(level, Relaxed);
+        if level != prior {
+            let private = crate::host::private_bytes();
+            tracing::info!(level, commit, ram, private, limits = ?limits(level), "Arc adaptive retention");
+        }
+        level != 0
+    } else {
+        pressure(before, commit, ram)
+    };
     LOW.store(low, Relaxed);
     SMALL.store(low && mode != Mode::Trim, Relaxed);
     if low && mode != Mode::Small {
@@ -130,6 +242,53 @@ pub(crate) fn sample_pc_pressure() {
     if before != low {
         tracing::info!(?mode, low, commit, ram, "Arc PC spare pressure");
     }
+}
+
+#[cfg(test)]
+static REPLAY: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+
+#[test]
+#[ignore = "B580, isolated adaptive watcher with no submissions"]
+fn arc_b580_watch_without_present() {
+    use super::{STEP, SPARE_IDLE_MS, buffer};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    let host = crate::host::host().unwrap();
+    assert!(host.is_arc_b580() && policy() == Some(Mode::Adaptive));
+    let queue: ID3D12InfoQueue = host.device.cast().unwrap();
+    let epoch = crate::host::started();
+    let healthy = (10 << 30, 10 << 30);
+    *REPLAY.lock().unwrap() = Some(healthy);
+    spawn_pressure_watcher();
+    let wait = |done: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed().as_secs() < 4);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        start.elapsed().as_millis()
+    };
+    wait(&|| track_idle());
+    let alloc = |kind, state| buffer(&host.device, kind, crate::hostmem::Pool::Diagnostics,
+        STEP, state, D3D12_RESOURCE_FLAG_NONE).unwrap();
+    let held = alloc(Kind::ReadBack, D3D12_RESOURCE_STATE_COPY_DEST);
+    drop(alloc(Kind::Upload, D3D12_RESOURCE_STATE_GENERIC_READ));
+    std::thread::sleep(std::time::Duration::from_millis(SPARE_IDLE_MS + 50));
+    let private = crate::host::private_bytes();
+    // External commit pressure sampled at the end of QA 30068.
+    *REPLAY.lock().unwrap() = Some((1_141_133_312, 8_122_675_200));
+    let react_ms = wait(&|| RETENTION.load(Relaxed) == 2);
+    let retire_ms = wait(&|| DONE.load(std::sync::atomic::Ordering::Acquire) > 0);
+    let retired = DONE.load(Relaxed);
+    assert_eq!(retired, super::HEAP);
+    assert_eq!(trim(u64::MAX), [0; 3]);
+    let after = crate::host::private_bytes();
+    *REPLAY.lock().unwrap() = Some(healthy);
+    let restore_ms = wait(&|| RETENTION.load(Relaxed) == 0);
+    assert_eq!(crate::host::started(), epoch);
+    drop(held);
+    assert_eq!(unsafe { queue.GetNumStoredMessages() }, 0);
+    println!("react_ms={react_ms} retire_extra_ms={retire_ms} retired={retired} private_before={private} private_after={after} restore_ms={restore_ms}");
 }
 
 #[test]
@@ -332,4 +491,26 @@ fn arc_b580_pc_spares() {
         println!("PC heaps {target} bytes each, held, reused and retired once");
     }
     assert!(gpu.log_messages().is_none());
+}
+
+#[test]
+fn adaptive_retention_recovers_without_exceeding_configured_caps() {
+    const G: u64 = 1 << 30;
+    let mut level = 0;
+    for (free, expected) in [
+        (22, 0), (3, 1), (1, 2), (2, 2), (3, 1), (4, 1), (5, 0),
+    ] {
+        level = retention_level(level, free * G);
+        assert_eq!(level, expected);
+        assert_eq!(limits(level).mips.min(16 << 20), 16 << 20);
+    }
+    assert_eq!(limits(2).copies, 0);
+    assert_eq!(limits(1).mips, 128 << 20);
+    assert_eq!(limits(2).idle_ms, 2000);
+    assert_eq!(limits(level).arena.min(256 << 20), 256 << 20);
+}
+
+#[cfg(test)]
+pub(super) fn replay_fragment_pressure() {
+    apply_pc_pressure(Mode::Adaptive, 444 << 20, 8 << 30);
 }

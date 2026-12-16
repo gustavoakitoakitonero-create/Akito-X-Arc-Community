@@ -800,26 +800,31 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let profile = submit_profile();
     let mut split = SubmitTimes::default();
     let thin_t0 = std::time::Instant::now();
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    // One owner per recorded slot until the entire batch is drained. Keep
+    // native entries (including nulls) in order without a parallel output map.
+    enum Slot {
+        Native(This),
+        Deferred(Arc<Recording>),
+    }
+    let mut slots = Vec::with_capacity(lists.len());
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
-            slots.push(None);
+            slots.push(Slot::Native(l));
             continue;
         }
         let front = front(l);
         front.close();
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
-            if !recording.done() {
-                pending.push(recording.clone());
-            }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
+            slots.push(Slot::Deferred(recording));
         }
     }
+    // Borrow the owners. Some translations may have completed while the
+    // remaining fronts were closed, before taking the global READY lock.
+    let mut pending: Vec<&Arc<Recording>> = slots.iter().filter_map(|slot| match slot {
+        Slot::Deferred(rec) if !rec.done() => Some(rec),
+        _ => None,
+    }).collect();
     if !pending.is_empty() {
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
@@ -837,11 +842,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                         promoted.push(r);
                     }
                 }
-                if let Some((first, rest)) = promoted.split_first() {
-                    first_claimed = Some(first.clone());
-                    for r in rest.iter().rev() {
-                        ready.push_front(r.clone());
-                    }
+                let mut promoted = promoted.into_iter();
+                first_claimed = promoted.next();
+                for r in promoted.rev() {
+                    ready.push_front(r);
                 }
             }
         }
@@ -892,11 +896,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
     }
-    let mut final_out = Vec::with_capacity(out.len());
-    for (i, slot) in slots.into_iter().enumerate() {
+    let mut final_out = Vec::with_capacity(slots.len());
+    for slot in slots {
         match slot {
-            None => final_out.push(out[i]),
-            Some(recording) => {
+            Slot::Native(list) => final_out.push(list),
+            Slot::Deferred(recording) => {
                 let back = recording.back();
                 if !back.is_null() {
                     final_out.push(back);
@@ -1932,9 +1936,34 @@ mod upload_tests {
             syncs: std::sync::atomic::AtomicU32::new(0),
             thin: thin::Front::default(),
             arc_units: 0,
+            arc_span: Default::default(),
         });
         list.thin.closed = true;
         list
+    }
+
+    #[test]
+    fn mixed_submission_preserves_native_and_completed_order() {
+        use std::sync::atomic::Ordering::Release;
+        let mut native = closed_list();
+        let mut back = closed_list();
+        let mut front = closed_list();
+        let mut empty = closed_list();
+        front.object = Object::new(&NEWER_THIN_FUNCTIONS);
+        empty.object = Object::new(&THIN_FUNCTIONS);
+        let native: This = (&mut *native as *mut List).cast();
+        let back: This = (&mut *back as *mut List).cast();
+        let rec = std::sync::Arc::new(super::Recording::new(0));
+        // Only the publication mirror borrows this pointer. The test owns back.
+        rec.back_ptr.store(back as usize, Release);
+        rec.done.store(true, Release);
+        front.thin.recording = Some(rec.clone());
+        let recorded: This = (&mut *front as *mut List).cast();
+        let skipped: This = (&mut *empty as *mut List).cast();
+        let null = std::ptr::null();
+        assert_eq!(super::submitted(&[recorded, native, skipped, recorded, null]), [back, native, back, null]);
+        assert!(front.thin.submitted && empty.thin.submitted);
+        assert_eq!(std::sync::Arc::strong_count(&rec), 2);
     }
 
     /// A list closed (or never recorded) still gets a block, aligned and

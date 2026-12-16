@@ -283,6 +283,30 @@ extern "system" fn compute_root_view(context: usize, address: u64, size: u64) ->
     }
 }
 
+// Index source precedence from ExzoTikStyle, larpcity/larp#6856 (GPL-3.0).
+// A non-indexed drawable has no count field to read, even at offset eight.
+fn drawable_indices(packed: usize, plain: usize, load: impl FnOnce(usize) -> u32) -> u32 {
+    match (packed, plain) {
+        (0, 0) => 0,
+        (0, ib) => load(ib + 8),
+        (object, _) => (load(object + 10) & 0x7f_ffff) * 3,
+    }
+}
+
+#[test]
+fn arc_drawable_reads_only_the_selected_index_source() {
+    assert_eq!(drawable_indices(0, 0, |_| unreachable!("no index metadata")), 0);
+    let read = |address| match address {
+        0x418 => 0x0100_0001,
+        0x7aa => u32::MAX,
+        _ => panic!("unexpected index source {address:x}"),
+    };
+    assert_eq!(drawable_indices(0, 0x410, read), 0x0100_0001);
+    for ib in [0, 0x410] {
+        assert_eq!(drawable_indices(0x7a0, ib, read), 3 * 0x7f_ffff);
+    }
+}
+
 /// In place of `xmem_bvh_title_geometry_from_drawable_q(out, geometry,
 /// opaque, own_format)`: the 48-byte geometry `out` from the drawable's
 /// `geometry` (+8 the vertex buffer, whose +0x40 is its format; +0x10 the
@@ -295,7 +319,7 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
         let packed = get::<usize>(geometry + 0x40);
         let vb = get::<usize>(geometry + 8);
         let ib = get::<usize>(geometry + 0x10);
-        let indices = if packed != 0 { (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3) } else { get::<u32>(ib + 8) };
+        let indices = drawable_indices(packed, ib, |address| get::<u32>(address));
         let format = get::<usize>(vb + 0x40);
         let flags = ((opaque as u8).wrapping_add(opaque as u8) | (get::<u8>(out) & 0xF8)).wrapping_add(1);
         put::<u8>(out, flags);

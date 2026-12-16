@@ -900,10 +900,58 @@ fn sync_covers(a: u32, b: u32) -> bool {
 /// access at all and is covered only by itself. Otherwise coverage is
 /// bitwise: every bit of `b` set in `a`.
 fn access_covers(a: u32, b: u32) -> bool {
-    a == b
-        || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
-        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && a & b == b)
+    // D3D12 Enhanced Barriers: COMMON (zero) implies all compatible
+    // accesses, not the empty bit set. See Triv89, larp-amd PR 1256.
+    match (a, b) {
+        _ if a == b => true,
+        (ACCESS_NO_ACCESS, _) | (_, ACCESS_NO_ACCESS) => false,
+        (ACCESS_COMMON, _) => true,
+        (_, ACCESS_COMMON) => false,
+        _ => a & b == b,
+    }
 }
+
+// Count only entries actually kept that the previous pruning pass would
+// have lost. Do not replay barriers or alter the resource lifetime.
+mod arc_common {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static OBSERVED: AtomicU64 = AtomicU64::new(0);
+    static PRESERVED: AtomicU64 = AtomicU64::new(0);
+    static EXAMPLES: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn witness(g: Global, other: Global) -> bool {
+        !has_split(g) && !has_split(other) && [0, 1].into_iter().all(|side| {
+            let a = other.access[side];
+            let b = g.access[side];
+            sync_covers(other.sync[side], g.sync[side])
+                && (access_covers(a, b) || (b == ACCESS_COMMON && a != ACCESS_NO_ACCESS))
+        }) && (0..2).any(|i| g.access[i] == ACCESS_COMMON && other.access[i] != ACCESS_COMMON)
+    }
+
+    pub(super) fn record(g: Global, merged: &[Global]) {
+        if merged.len() < 2 || !g.access.contains(&ACCESS_COMMON) || has_split(g)
+            || !crate::pipeline::arc_trace::visibility() {
+            return;
+        }
+        OBSERVED.fetch_add(1, Relaxed);
+        if let Some(&other) = merged.iter().find(|&&o| witness(g, o)) {
+            PRESERVED.fetch_add(1, Relaxed);
+            if EXAMPLES.fetch_add(1, Relaxed) < 12 {
+                tracing::info!(clock=crate::queue::presented(), kept=?g, narrower=?other,
+                    "Arc COMMON corrected mask");
+            }
+        }
+    }
+
+    pub(crate) fn drain(frame: u64) {
+        let observed = OBSERVED.swap(0, Relaxed);
+        let preserved = PRESERVED.swap(0, Relaxed);
+        tracing::info!(frame, observed, preserved, "Arc COMMON recording window");
+    }
+}
+
+pub(crate) use arc_common::drain as common_window;
 
 /// The union of two access masks for a merged barrier, or `None` when
 /// either is `NO_ACCESS`: a `NO_ACCESS` side flushes and invalidates
@@ -1006,6 +1054,7 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
                         && access_covers(other.access[1], g.access[1])
                 });
             if !covered {
+                arc_common::record(g, &merged);
                 kept.push(g);
             }
         }
@@ -1285,6 +1334,43 @@ impl Wait {
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+// VODKA 17b0a51 and 7e11294 (skuzadev). Synchronize the actual card
+// snapshot, not unrelated UAV work. Buffers use whole-resource barriers.
+pub(crate) fn snapshot_copy(
+    list: &HostList, source: &ID3D12Resource, dest: &ID3D12Resource, src_uav: bool,
+    dest_reused: bool, after: bool,
+) {
+    use windows::Win32::Graphics::Direct3D12 as dx;
+    let shader = if list.compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let readers = shader | if list.compute { 0 } else { SYNC_DRAW };
+    let writers = shader | SYNC_COPY | dx::D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32;
+    let order = |x, y| if after { [y,x] } else { [x,y] };
+    let barriers = [
+        Buffer {
+            sync: order(writers, SYNC_COPY),
+            access: order(ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE),
+            resource: source.as_raw(), offset: 0, size: u64::MAX,
+        },
+        Buffer {
+            sync: order(readers, SYNC_COPY),
+            access: order(dx::D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32 | ACCESS_SHADER_RESOURCE,
+                ACCESS_COPY_DEST),
+            resource: dest.as_raw(), offset: 0, size: u64::MAX,
+        },
+    ];
+    let active = &barriers[usize::from(!src_uav)..1 + usize::from(after || dest_reused)];
+    if active.is_empty() { return; }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: active.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: active.as_ptr().cast() },
+    };
+    list.note_gpu_barrier_work();
+    // SAFETY: same representation as clamp_after. Both resources and
+    // the local array are alive through the recording call.
+    unsafe { list.list7.Barrier(&[group]) };
 }
 
 /// Records the wait after an indirect-argument clamp on `list`'s scratch
@@ -1567,6 +1653,34 @@ pub(crate) struct Batch {
 unsafe impl Send for Batch {}
 
 impl Batch {
+    // Physical regression. Only the second dependency makes the CS output
+    // available as indirect arguments. Exercise both direct and held paths.
+    #[cfg(test)]
+    pub(crate) fn test_common_pair(list: &ID3D12GraphicsCommandList7, reverse: bool) {
+        let mut entries = vec![
+            Global {
+                sync: [SYNC_ALL; 2],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
+        ];
+        if reverse { entries.reverse(); }
+        assert!(entries.iter().all(Global::global_takes));
+        dedup_globals_with(&mut entries, true);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.iter().filter(|g| g.orders_indirect()).count(), 1);
+        if reverse {
+            let batch = Self::new(&entries, &[]);
+            drop(entries);
+            batch.record(list);
+        } else {
+            record(list, &entries, &[]);
+        }
+    }
+
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
         Self { globals: globals.to_vec(), textures: textures.to_vec() }
     }
@@ -1670,6 +1784,52 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     };
     let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
+}
+
+// LarpCity #6591 (gamingwithhomie b39721b9, 9b94e232, RussianSanta12
+// 25868e89; based on MaxiMaster3557 / cnf-larp-arc-b580 0b2cc70e).
+// Do not enable an all-queue drain or a CPU fence. These are barriers
+// inside the command list that actually dispatches the exposure work.
+const ARC_EXPOSURE_FLUSH: Global = Global {
+    sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON; 2],
+};
+const ARC_SUMS_UAV: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2],
+};
+
+fn exposure_barriers(hash: &str) -> &'static [Global] {
+    if hash.eq_ignore_ascii_case("214cae4f6e1ef745") {
+        &[ARC_EXPOSURE_FLUSH, ARC_SUMS_UAV]
+    } else if hash.eq_ignore_ascii_case("e622b718b6d9b057") {
+        &[ARC_EXPOSURE_FLUSH]
+    } else {
+        &[]
+    }
+}
+
+pub(crate) fn arc_exposure(list: &HostList, hash: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_ARC_EXPOSURE_WAIT").as_deref() == Ok("1")
+        && crate::host::initialized_arc_b580() == Some(true)) { return; }
+    for wait in exposure_barriers(hash) {
+        let global = std::slice::from_ref(wait);
+        list.note_barriers(global, &[]);
+        list.bump_indirect_epoch();
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("B580 exposure barrier {hash}"));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| format!("B580 exposure barrier {hash}"));
+        record(&list.list7, global, &[]);
+    }
+}
+
+#[test]
+fn arc_exposure_hash_scope() {
+    assert_eq!(exposure_barriers("214CAE4F6E1EF745").len(), 2);
+    assert_eq!(exposure_barriers("e622b718b6d9b057").len(), 1);
+    for hash in ["d511f57ab09c0a90", "9f1f95875944d82a", "f710ed8f1038035e", ""] {
+        assert!(exposure_barriers(hash).is_empty());
+    }
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -2364,6 +2524,31 @@ mod tests {
         let mut not_covered = vec![specific, half];
         dedup_globals_with(&mut not_covered, true);
         assert_eq!(not_covered, vec![specific, half]);
+    }
+
+    #[test]
+    fn arc_common_never_narrows_when_pruning_globals() {
+        for specific in [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT,
+                         ACCESS_COPY_SOURCE, ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS] {
+            assert!(!access_covers(specific, ACCESS_COMMON), "specific={specific:#x}");
+            assert!(access_covers(ACCESS_COMMON, specific));
+        }
+        // A wider sync domain does not make a narrow access sufficient.
+        let wide = Global { sync: [SYNC_ALL_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        for access in [[ACCESS_UNORDERED_ACCESS, ACCESS_COMMON], [ACCESS_COMMON; 2]] {
+            let compute = Global { sync: [SYNC_COMPUTE_SHADING; 2], access };
+            assert!(wide.global_takes() && compute.global_takes());
+            assert!(arc_common::witness(compute, wide));
+            assert!(!arc_common::witness(wide, compute));
+            assert!(!arc_common::witness(compute, compute));
+            assert!(!arc_common::witness(compute, Global { sync: [SYNC_COPY; 2], ..wide }));
+            assert!(!arc_common::witness(compute, Global { access: [ACCESS_NO_ACCESS; 2], ..wide }));
+            for mut both in [vec![wide, compute], vec![compute, wide]] {
+                let original = both.clone();
+                dedup_globals_with(&mut both, true);
+                assert_eq!(both, original);
+            }
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! block (a lock found held, a condition waited on), so it costs nothing
 //! on the paths that do not wait.
 //!
-//! A thread of ours ([`start`]) looks at the frame count once a second.
+//! A thread of ours ([`start`]) samples the frame count every 100 ms.
 //! When no frame has begun for `LARP_STALL_S` seconds (20 by default; 0
 //! turns it off) it says, once per stall, every slot that is not idle: the
 //! thread (its id and name), what it waits for, where, and for how long;
@@ -256,6 +256,7 @@ pub(crate) fn start() {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
             let early = std::env::var("LARP_ARC_STALL_SAMPLE").as_deref() == Ok("1");
+            let mut monitor = crate::host::arc_progress::Monitor::default();
             let mut sample = 0;
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
@@ -265,6 +266,9 @@ pub(crate) fn start() {
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
+                if early && now != 0 {
+                    monitor.sample(now, now_ms());
+                }
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     sample = 0;

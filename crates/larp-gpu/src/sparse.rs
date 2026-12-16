@@ -65,6 +65,7 @@
 //! made (`crate::made`, a new heap). The submission lock is held around
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
+use crate::feature_query::FeatureQuery as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -212,7 +213,7 @@ fn tier(device: &ID3D12Device) -> i32 {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
+        device.check_feature(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
     let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
     // `LARP_RT_WHOLE`: the buffers are made whole whatever the device has, for a frame
@@ -286,6 +287,7 @@ impl Sparse {
             });
             return None;
         };
+        crate::hostmem::virtual_buffer(class.pool(), &resource, width, crate::hostmem::arc_ranges::Kind::Reserved);
         let id = {
             let mut r = registry();
             let id = r.next;
@@ -457,6 +459,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
+    let mut geometry_unmap = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -490,6 +493,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            geometry_unmap |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -500,6 +504,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
+            geometry_unmap |= e.class == Class::Geometry && !e.chunks.is_empty();
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -518,13 +523,20 @@ pub(crate) fn send(host: &crate::host::Host) {
             Ordering::Release,
         );
     }
+    // larp-amd-fix be97eb58 (GPL-3.0). Mapping changes concern the
+    // whole reserved resource even if COPY is writing another chunk.
+    // Outside the registry lock, under submission order: prior COPY signal,
+    // DIRECT wait, tile changes, then the existing signal for later copies.
+    if geometry || geometry_unmap {
+        host.geometry_after_uploads();
+    }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if geometry {
+    if geometry || geometry_unmap {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.

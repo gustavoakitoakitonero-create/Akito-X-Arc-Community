@@ -60,6 +60,64 @@ fn sleep_then_spin(sampled: Instant, wait: Duration) {
     }
 }
 
+// Adapted from ismaiiil, larp-amd #1227 adeb402c (GPL-3.0), and
+// Zelbrad/VIda-LARP 6426a77. Keep the Arc clock and its single deadline sample.
+#[derive(Default)]
+pub(crate) struct Pacer {
+    last: Option<(Instant, Duration)>,
+}
+
+impl Pacer {
+    fn target(&self, interval: Duration) -> Option<Instant> {
+        let (anchor, previous) = self.last?;
+        (interval == previous).then(|| anchor.checked_add(interval)).flatten()
+    }
+
+    fn finish(&mut self, interval: Duration, now: Instant) {
+        let anchor = self.target(interval)
+            .filter(|t| now.saturating_duration_since(*t) < Duration::from_millis(2))
+            .unwrap_or(now);
+        self.last = Some((anchor, interval));
+    }
+
+    /// Per swap chain, outside the Present timer and without holding the clock lock.
+    pub(crate) fn before_present(&mut self) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| pacing_enabled("LARP_PRESENT_PACING")) {
+            return;
+        }
+        let Some(interval) = clock().as_ref().map(|c| c.interval) else { return };
+        if let Some(target) = self.target(interval) {
+            let sampled = Instant::now();
+            let wait = target.saturating_duration_since(sampled);
+            if !wait.is_zero() {
+                sleep_then_spin(sampled, wait);
+                crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, sampled.elapsed().as_micros() as u64);
+            }
+        }
+        self.finish(interval, Instant::now());
+    }
+}
+
+fn pacing_enabled(key: &str) -> bool {
+    let enabled = std::env::var(key).is_ok_and(|v| v.trim() == "1");
+    if enabled {
+        tracing::info!(key, "frame pacing enabled");
+    }
+    enabled
+}
+
+// Independent flip, origin and vblank schedules. A poll must never consume one.
+static EVENT_PACERS: [Mutex<Pacer>; 3] = [const { Mutex::new(Pacer { last: None }) }; 3];
+
+fn event_pacer(kind: u32, limit: Duration, interval: Duration, enabled: bool) -> Option<&'static Mutex<Pacer>> {
+    if enabled && limit >= interval {
+        EVENT_PACERS.get(kind as usize)
+    } else {
+        None
+    }
+}
+
 struct Clock {
     start: Instant,
     interval: Duration,
@@ -221,9 +279,13 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
+    static EVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let even = *EVEN.get_or_init(|| pacing_enabled("LARP_EVEN_PACING"));
+    let mut pacer = event_pacer(kind, limit, interval, even)
+        .map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(p) = &pacer {
+        wait = p.target(interval).map_or(Duration::ZERO, |t| t.saturating_duration_since(sampled));
+    } else if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
     }
@@ -235,9 +297,13 @@ pub(crate) extern "system" fn wait(
         TIMEOUT
     } else {
         sleep_then_spin(sampled, wait);
+        if let Some(p) = &mut pacer {
+            p.finish(interval, Instant::now());
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    drop(pacer);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -252,6 +318,7 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        crate::pipeline::arc_trace::tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
@@ -288,9 +355,39 @@ pub(crate) extern "system" fn statistics(
     S_OK
 }
 
+#[cfg(all(test, windows))]
+mod arc_present;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacing_reanchors_late_frames_and_follows_rate_changes() {
+        let mut p = Pacer::default();
+        let t = Instant::now();
+        let dt = Duration::from_micros(33_333);
+        assert_eq!(p.target(dt), None);
+        p.finish(dt, t);
+        p.finish(dt, t + dt + Duration::from_millis(1));
+        assert_eq!(p.target(dt), Some(t + dt * 2));
+        let late = t + dt * 2 + Duration::from_millis(12);
+        p.finish(dt, late);
+        assert_eq!(p.target(dt), Some(late + dt));
+        assert_eq!(p.target(SIXTIETH), None);
+        p.finish(SIXTIETH, late);
+        assert_eq!(p.target(SIXTIETH), Some(late + SIXTIETH));
+    }
+
+    #[test]
+    fn pacing_excludes_polls_and_keeps_flip_separate() {
+        let event = |i| event_pacer(i, SIXTIETH, SIXTIETH, true).unwrap();
+        assert!(!std::ptr::eq(event(0), event(2)));
+        assert!(!std::ptr::eq(event(1), event(2)));
+        assert!(event_pacer(2, Duration::ZERO, SIXTIETH, true).is_none());
+        assert!(event_pacer(0, SIXTIETH, SIXTIETH, false).is_none());
+        assert!(event_pacer(3, SIXTIETH, SIXTIETH, true).is_none());
+    }
 
     #[test]
     fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {

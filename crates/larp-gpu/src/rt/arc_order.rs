@@ -107,6 +107,20 @@ fn arc_b580_rebuild_scratch_and_traverse() {
                 r.as_raw()
             );
         }
+        // Deliberately declare a shorter suballocation in a full-size owned
+        // buffer. No sparse span, no prior build. An update becomes a full
+        // build and must be refused before the first real build below.
+        let mut small = make(false);
+        small.dest = bottom.GetGPUVirtualAddress();
+        small.flags |= 0x20;
+        small.block = Some((bottom.clone(), lo.ResultDataMaxSizeInBytes - 1));
+        small.scratch = Some((work.GetGPUVirtualAddress(), size, work.clone()));
+        let previous = C[C_LARGER].load(Ordering::Relaxed);
+        let _ = record_jobs(&ready, &list, vec![small], false);
+        assert_eq!(C[C_LARGER].load(Ordering::Relaxed), previous + 1);
+        assert!(!map_read().as_ref().is_some_and(|m| m.contains_key(&bottom.GetGPUVirtualAddress())));
+        println!("B580 DXR fallback refused before recording at {} bytes, required {}",
+            lo.ResultDataMaxSizeInBytes - 1, lo.ResultDataMaxSizeInBytes);
         for i in 0..N {
             let mut inst = [0u32; 16];
             inst[0] = 1f32.to_bits();
@@ -124,7 +138,7 @@ fn arc_b580_rebuild_scratch_and_traverse() {
                     j.instances = Some((src, 0));
                 }
                 j.dest = dest.GetGPUVirtualAddress();
-                j.block = Some(dest.clone());
+                j.block = Some((dest.clone(), j.info.ResultDataMaxSizeInBytes));
                 j.scratch = Some((work.GetGPUVirtualAddress(), size, work.clone()));
                 assert!(record_jobs(&ready, &list, vec![j], false));
                 assert!(
@@ -176,4 +190,33 @@ fn arc_b580_rebuild_scratch_and_traverse() {
         assert_eq!(recorded.unwrap_or_default(), 0);
         assert_eq!(messages.unwrap_or_default(), 0);
     }
+}
+
+#[test]
+#[ignore = "isolated B580 debug device with LARP_RT=off"]
+fn arc_empty_tlas_published_after_fence() {
+    use crate::host::wait_test_support::queue_state;
+    use crate::queues::GRAPHICS;
+    let host = host().unwrap();
+    assert!(off() && host.is_arc_b580());
+    assert!(std::env::var_os("LARP_D3D12_DEBUG").is_some());
+    let info = host.device.cast::<ID3D12InfoQueue>().expect("debug layer");
+    let device = host.device.cast::<ID3D12Device5>().unwrap();
+    let before = queue_state(host, GRAPHICS);
+    assert_eq!(host.log_messages(), None);
+    let tlas = make_empty(host, &device).expect("empty TLAS build");
+    let after = queue_state(host, GRAPHICS);
+    assert!(after.signalled > before.signalled);
+    assert_ne!(after.completed, u64::MAX);
+    assert!(after.completed >= after.signalled, "{after:?}");
+    // SAFETY: both COM references are live until after execution.
+    unsafe {
+        host.device.GetDeviceRemovedReason().unwrap();
+        assert_ne!(tlas.GetGPUVirtualAddress(), 0);
+        assert_eq!(tlas.GetGPUVirtualAddress() % 256, 0);
+        assert_eq!(tlas.GetDesc().Flags, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        println!("B580 empty TLAS: {before:?} -> {after:?}, bytes={}, debug messages={}",
+            tlas.GetDesc().Width, info.GetNumStoredMessages());
+    }
+    assert_eq!(host.log_messages(), None);
 }

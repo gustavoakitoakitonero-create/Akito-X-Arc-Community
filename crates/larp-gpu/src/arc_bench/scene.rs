@@ -19,13 +19,24 @@ const COLUMNS: usize = 24;
 type Bands = [u16; 3 * COLUMNS];
 pub(super) fn row_light() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| super::scene_at().is_some()
+    *ENABLED.get_or_init(|| super::configured_scene().is_some()
         && std::env::var("LARP_ARC_ROW_LIGHT").as_deref() == Ok("1"))
 }
 
+// Leave the historical three row offsets intact. In selective QA, the fourth
+// footprint covers the green band above row 137/1080 (24656, frame 23000).
+fn wide_stride() -> usize {
+    if rgb::enabled() { 2 * WIDE_STRIDE } else { WIDE_STRIDE }
+}
+fn upper_band() -> bool {
+    rgb::enabled() && crate::pipeline::arc_trace::visibility()
+}
+fn wide_top(height: u32, i: usize) -> u32 {
+    if i == 3 { height / 16 } else { ((height - 1) * (i as u32 + 1)) / 4 }
+}
 // Keep the pool's capacity fixed for this process, even across HDR or resolution changes.
 fn capacity() -> usize {
-    if rgb::enabled() { 6 * WIDE_STRIDE } else if row_light() { 3 * WIDE_STRIDE } else { SIZE }
+    if row_light() { (3 + usize::from(upper_band())) * wide_stride() } else { SIZE }
 }
 const MAX_PENDING: usize = 8;
 type Pixel = [u16; 3];
@@ -119,6 +130,7 @@ impl Layout {
 pub(crate) struct Probe {
     buffer: ID3D12Resource,
     layout: Layout,
+    upper: bool,
 }
 
 impl Probe {
@@ -169,12 +181,16 @@ impl Probe {
             };
             let wide = layout.wide();
             let span = if wide { layout.width } else { WIDTH as u32 };
-            let pitch = if wide { (capacity()/3) as u32 } else { 256 };
-            let stride = if wide { capacity()/3 } else { STRIDE };
-            for i in 0..if wide { 3 } else { REGIONS } {
-                let (x, y) = if wide { (0, i as u32 + 1) } else { SPOTS[i] };
-                let left = (layout.width - span) * x / 4;
-                let top = (layout.height - 1) * y / 4;
+            let stride = if wide { wide_stride() } else { STRIDE };
+            let pitch = if wide { stride as u32 } else { 256 };
+            let upper = wide && active.is_some() && upper_band();
+            for i in 0..if wide { 3 + usize::from(upper) } else { REGIONS } {
+                let (left, top) = if wide {
+                    (0, wide_top(layout.height, i))
+                } else {
+                    let (x, y) = SPOTS[i];
+                    ((layout.width - span) * x / 4, (layout.height - 1) * y / 4)
+                };
                 let area = D3D12_BOX {
                     left,
                     top,
@@ -202,7 +218,7 @@ impl Probe {
                 copy.list
                     .CopyTextureRegion(&to, 0, 0, 0, &from, Some(&area));
             }
-            Some(Self { buffer, layout })
+            Some(Self { buffer, layout, upper })
         }
     }
 
@@ -230,7 +246,7 @@ impl Probe {
                 for (i, row) in out.iter_mut().enumerate() {
                     let offset = if wide {
                         let (x, y) = SPOTS[i];
-                        (y as usize - 1) * (capacity()/3)
+                        (y as usize - 1) * wide_stride()
                             + ((self.layout.width as usize - WIDTH) * x as usize / 4) * step
                     } else {
                         i * STRIDE
@@ -244,11 +260,17 @@ impl Probe {
                 let bands = if wide {
                     let rows = std::array::from_fn(|i| {
                         std::slice::from_raw_parts(
-                            p.cast::<u8>().add(i * (capacity()/3)), self.layout.width as usize * step,
+                            p.cast::<u8>().add(i * wide_stride()), self.layout.width as usize * step,
                         )
                     });
                     if rgb::enabled() {
                         rgb::record(stage, clock, pair, self.layout, rows);
+                        if self.upper {
+                            let upper = std::slice::from_raw_parts(
+                                p.cast::<u8>().add(3 * wide_stride()), self.layout.width as usize * step,
+                            );
+                            rgb::record(stage, clock, pair, self.layout, [upper]);
+                        }
                     }
                     self.layout.bands(rows)
                 } else {
@@ -461,6 +483,16 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arc_upper_probe_never_shifts_legacy_rows() {
+        for (h, expected) in [(720, [179,359,539,45]), (1080, [269,539,809,67])] {
+            assert_eq!(std::array::from_fn::<_, 4, _>(|i| wide_top(h, i)), expected);
+            assert!(wide_top(h, 3) < h / 8);
+        }
+        for h in [5, 431, 544, 720, 900, 1080, 16384] {
+            assert!((0..4).all(|i| wide_top(h, i) < h));
+        }
+    }
     #[test]
     fn row_light_odd_width_ignores_alpha_and_checks_bounds() {
         for width in [32, 37, 1920, 4096] {

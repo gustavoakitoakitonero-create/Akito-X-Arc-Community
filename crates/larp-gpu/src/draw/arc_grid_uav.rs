@@ -169,9 +169,37 @@ impl State {
                 tracing::warn!(slot, "Arc grid raw slot unavailable");
                 continue;
             };
-            list.hold_copy(s);
+            // The private RAW view aliases this exact range of the original buffer.
+            list.hold_write(s, address, len);
             host.raw_uav_at(index, &s.buffer, offset, len);
             words[start + slot] = index;
+            // Correlate the actual lighting PS, its active viewport, allocations
+            // and its private mask. An output screenshot alone cannot show this.
+            static OBSERVE: OnceLock<bool> = OnceLock::new();
+            if *OBSERVE.get_or_init(|| std::env::var("LARP_ARC_NATIVE_PROBE").as_deref() == Ok("1")) {
+                static COUNT: AtomicUsize = AtomicUsize::new(0);
+                static CHANGES: AtomicUsize = AtomicUsize::new(0);
+                static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = COUNT.fetch_add(1, Ordering::Relaxed);
+                let vp = self.viewports.first().map(|v| (v.Width, v.Height)).unwrap_or_default();
+                let size = (u64::from(vp.0.to_bits()) << 32) | u64::from(vp.1.to_bits());
+                let changed = LAST.swap(size, Ordering::Relaxed) != size;
+                let changes = if changed { CHANGES.fetch_add(1, Ordering::Relaxed) + 1 } else { CHANGES.load(Ordering::Relaxed) };
+                if n < 4 || n % 4096 == 0 || (changed && changes <= 32) {
+                    let shape = |id| {
+                        let Some(tex) = crate::resource::host_copy_made(id) else { return (0, 0) };
+                        // SAFETY: the temporary strong reference covers only this query.
+                        let desc = unsafe { tex.texture.GetDesc() };
+                        (desc.Width, desc.Height)
+                    };
+                    let color = self.targets.first().copied().filter(|&x| x != 0)
+                        .map(|id| shape(id as _)).unwrap_or_default();
+                    let depth = if self.depth != 0 { shape(self.depth as _) } else { (0, 0) };
+                    tracing::info!(list=list.id(), sample=n, changes, vw=vp.0, vh=vp.1,
+                        rw=color.0, rh=color.1, dw=depth.0, dh=depth.1, mask=d[4], bytes=len,
+                        "Arc scene grid");
+                }
+            }
             if crate::host::arc_args::window().is_some() {
                 tracing::info!(
                     list = list.id(),
@@ -190,7 +218,7 @@ fn arc_grid_view_limits() {
     let mut d = [0u32; 10];
     d[0] = 42;
     d[1] = 1;
-    for (count, bytes) in [(212160, 848640), (168480, 673920)] {
+    for (count, bytes) in [(212160, 848640), (168480, 673920), (848640, 3394560)] {
         d[4] = count;
         assert!(typed_range(&d, 16, bytes, bytes + 16));
         assert!(!typed_range(&d, 0, bytes, bytes - 1));
@@ -238,22 +266,57 @@ fn arc_b580_grid_bounds() {
     use windows::core::Interface;
     let gpu = host().unwrap();
     assert!(gpu.is_arc_b580());
-    let _debug: ID3D12InfoQueue = gpu.device.cast().unwrap();
-    let heap = HostHeap::new(false, 8).unwrap();
+    let debug: ID3D12InfoQueue = gpu.device.cast().unwrap();
+    let heap = HostHeap::new(false, 32).unwrap();
     // SAFETY: private, CPU-only descriptor. The list retains the visible heap
     // and all resources survive the synchronous execute below.
     let cpu: ID3D12DescriptorHeap = unsafe {
         gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 1,
+            NumDescriptors: 16,
             ..Default::default()
         }).unwrap()
     };
-    for (w, h) in [
+    // Exercise the same raw view creation as the PS, separately from
+    // ClearUAV, which needs a CPU descriptor and its shader-visible copy.
+    let range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 1,
+        ..Default::default()
+    };
+    let table = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: &range,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let root = crate::host::root_signature_from_params(&gpu.device, &[table]).unwrap();
+    let code = crate::host::compile(
+        r"RWByteAddressBuffer masks : register(u0);
+        [numthreads(256,1,1)]
+        void main(uint3 i : SV_DispatchThreadID) {
+            uint bytes; masks.GetDimensions(bytes);
+            if (i.x < bytes / 4) { uint old; masks.InterlockedXor(i.x * 4, 0x10101010, old); }
+        }", windows::core::s!("main"), windows::core::s!("cs_5_0"),
+    ).unwrap();
+    // SAFETY: root and code outlive pipeline creation. The API borrows both.
+    let pipeline: ID3D12PipelineState = unsafe {
+        gpu.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        }).unwrap()
+    };
+    for (i, (w, h)) in [
         (1u32, 1u32), (33, 33), (768, 432), (864, 480), (960, 544),
         (1120, 624), (1280, 720), (1920, 1080), (2560, 1440),
         (3440, 1440), (3840, 2160), (7680, 4320),
-    ] {
+    ].into_iter().enumerate() {
+        let slot = 3 + i as u32;
         let n = mask_words(w.div_ceil(32) * h.div_ceil(32) * SLICES).unwrap();
         let len = u64::from(n) * 4;
         let size = len + 512;
@@ -262,7 +325,7 @@ fn arc_b580_grid_bounds() {
         let (upload, p) = gpu.upload_buffer(Pool::Diagnostics, size).unwrap();
         let list = gpu.new_list().unwrap();
         list.note_gpu_work();
-        heap.raw_uav_at(3, &buf, 256, len);
+        heap.raw_uav_at(slot, &buf, 256, len);
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -278,25 +341,39 @@ fn arc_b580_grid_bounds() {
         // SAFETY: matching descriptors, bounded allocations, no aliasing.
         // Poison both 256-byte guards and all mask words before the clear.
         unsafe {
-            let handle = cpu.GetCPUDescriptorHandleForHeapStart();
+            let mut handle = cpu.GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += i * gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             gpu.device.CreateUnorderedAccessView(&buf, None, Some(&desc), handle);
+            let clear_slot = slot + 16;
+            gpu.device.CopyDescriptorsSimple(1, heap.cpu(clear_slot), handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             p.write_bytes(0x55, size as usize);
             upload.Unmap(0, None);
             let cmd = &list.list;
             cmd.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
             cmd.CopyBufferRegion(&buf, 0, &upload, 0, size);
             cmd.ResourceBarrier(&[transition(&buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-            cmd.ClearUnorderedAccessViewUint(heap.gpu_handle(3), handle, &buf, &[0xA6A6A6A6; 4], &[]);
+            cmd.ClearUnorderedAccessViewUint(heap.gpu_handle(clear_slot), handle, &buf, &[0xA6A6A6A6; 4], &[]);
+            cmd.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
+            cmd.SetComputeRootSignature(&root);
+            cmd.SetPipelineState(&pipeline);
+            cmd.SetComputeRootDescriptorTable(0, heap.gpu_handle(slot));
+            cmd.Dispatch(n.div_ceil(256), 1, 1);
             cmd.ResourceBarrier(&[transition(&buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             cmd.CopyBufferRegion(&read, 0, &buf, 0, size);
+            // Submission can drain the debug queue. Check recording first.
+            assert!(gpu.log_messages().is_none(), "{w}x{h}: recording");
             list.close();
+            assert_eq!(debug.GetNumStoredMessages(), 0, "{w}x{h}: close");
             gpu.execute(&[&list]);
             let mut data = std::ptr::null_mut();
             read.Map(0, None, Some(&mut data)).unwrap();
             let bytes = std::slice::from_raw_parts(data.cast::<u8>(), size as usize);
             let end = 256 + len as usize;
             assert!(bytes[..256].iter().all(|&b| b == 0x55));
-            assert!(bytes[256..end].iter().all(|&b| b == 0xA6));
+            assert!(bytes[256..end].iter().all(|&b| b == 0xB6));
             assert!(bytes[end..].iter().all(|&b| b == 0x55));
             read.Unmap(0, Some(&D3D12_RANGE::default()));
             list.release();

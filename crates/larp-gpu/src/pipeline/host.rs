@@ -146,27 +146,69 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
-    let count = (targets.NumRenderTargets as usize).min(8);
-    let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
-    };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
-    }
+    let intel = arc_masked_blend();
+    host_blend_for(blend, targets, |format| intel &&
+        crate::descriptor::host::format_support(format).contains(D3D12_FORMAT_SUPPORT1_BLENDABLE))
+}
+
+// LarpCity #6591, 68b86784 and 8cff4c4a. Original workaround by
+// Zum0DePapaya (#3990). Keep it opt-in for masked, blendable B580 targets.
+fn arc_masked_blend() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("LARP_ARC_MASKED_BLEND").as_deref() == Ok("1")
+        && crate::host::initialized_arc_b580() == Some(true))
+}
+
+fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY,
+                  eligible: impl Fn(DXGI_FORMAT) -> bool) -> D3D12_BLEND_DESC {
     let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
-    }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    let independent = blend.IndependentBlendEnable.as_bool();
+    for i in 0..(targets.NumRenderTargets as usize).min(8) {
+        let format = targets.RTFormats[i];
+        let mut target = blend.RenderTarget[if independent { i } else { 0 }];
+        if integer_format(format) {
+            if !target.BlendEnable.as_bool() { continue; }
+            target.BlendEnable = false.into();
+        } else if format != DXGI_FORMAT_UNKNOWN && target.RenderTargetWriteMask == 0
+            && !target.LogicOpEnable.as_bool() && eligible(format) {
+            target = D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(), LogicOpEnable: false.into(),
+                SrcBlend: D3D12_BLEND_ZERO, DestBlend: D3D12_BLEND_ONE, BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ZERO, DestBlendAlpha: D3D12_BLEND_ONE,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD, LogicOp: D3D12_LOGIC_OP_NOOP,
+                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+        } else { continue; }
+        if !host.IndependentBlendEnable.as_bool() {
+            host.IndependentBlendEnable = true.into();
+            host.RenderTarget = [blend.RenderTarget[0]; 8];
         }
+        host.RenderTarget[i] = target;
     }
     host
+}
+
+#[test]
+fn arc_masked_blend_only_changes_eligible_colour_slots() {
+    let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 4, ..Default::default() };
+    targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    targets.RTFormats[1] = DXGI_FORMAT_R8_UINT;
+    targets.RTFormats[3] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let mut b = D3D12_BLEND_DESC::default();
+    let off = host_blend_for(&b, &targets, |_| false);
+    assert!(!off.IndependentBlendEnable.as_bool());
+    let on = host_blend_for(&b, &targets, |f| f != DXGI_FORMAT_R16G16B16A16_FLOAT);
+    assert!(on.IndependentBlendEnable.as_bool());
+    assert_eq!(on.RenderTarget[0].SrcBlend, D3D12_BLEND_ZERO);
+    assert_eq!(on.RenderTarget[0].DestBlendAlpha, D3D12_BLEND_ONE);
+    assert_eq!(on.RenderTarget[0].RenderTargetWriteMask, 15);
+    for i in 1..4 { assert_eq!(on.RenderTarget[i].RenderTargetWriteMask, 0); }
+    b.RenderTarget[0].RenderTargetWriteMask = 3;
+    b.RenderTarget[0].BlendEnable = true.into();
+    let mixed = host_blend_for(&b, &targets, |_| true);
+    assert!(mixed.RenderTarget[0].BlendEnable.as_bool());
+    assert!(!mixed.RenderTarget[1].BlendEnable.as_bool());
+    assert_eq!(mixed.RenderTarget[3].RenderTargetWriteMask, 3);
 }
 
 impl GraphicsState {
@@ -1206,7 +1248,9 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state: Cow<'_, str> = if quad {
+        let state: Cow<'_, str> = if arc_masked_blend() {
+            Cow::Owned(format!("{} arc masked blend v1 quad={quad}", g.describe()))
+        } else if quad {
             Cow::Owned(format!("{} quad mask", g.describe()))
         } else {
             Cow::Borrowed(g.describe())
@@ -1479,6 +1523,77 @@ fn with_cached<D>(
     let mut copy = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(desc) });
     set(&mut copy, cached_pso(cached));
     copy
+}
+
+#[test]
+#[ignore = "physical B580, debug layer; own depth shader in a temporary cache"]
+fn arc_depth_blob_restart() {
+    use std::{cell::Cell, env, fs, process::Command};
+    use windows::core::{Interface, s};
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    use super::blobs;
+    const DIR: &str = "ARC_TEST_DEPTH_BLOB_DIR";
+    if let Some(dir) = env::var_os(DIR) {
+        let warm = env::var("ARC_TEST_DEPTH_BLOB_PHASE").unwrap() == "reload";
+        blobs::use_pipeline_cache(dir.into());
+        let gpu = crate::host::host().unwrap();
+        assert!(gpu.is_arc_b580());
+        let info: ID3D12InfoQueue = gpu.device.cast().unwrap();
+        let vs = crate::host::compile(
+            "float4 main(uint i:SV_VertexID):SV_Position{return float4(i&1,i>>1,0.5,1);}",
+            s!("main"), s!("vs_5_0")).unwrap();
+        let root = crate::host::root_signature_from_params(&gpu.device, &[]).unwrap();
+        let key = blobs::name("graphics", b"arc-empty-root-v1", &[&vs], "triangle-solid-none-depth32-less-write");
+        assert_eq!(blobs::on_disk(&key), warm);
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root)),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(), ..Default::default()
+            },
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: true.into(), DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_LESS, ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            DSVFormat: DXGI_FORMAT_D32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let calls = Cell::new(0);
+        let bytes = Cell::new(0);
+        let made = blobs::pipeline(&key, "graphics", |cached| {
+            calls.set(calls.get() + 1);
+            bytes.set(cached.map_or(0, <[u8]>::len));
+            // SAFETY: bytecode, root signature and optional driver blob live throughout creation.
+            unsafe { gpu.device.CreateGraphicsPipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c)) }
+        });
+        // SAFETY: exactly one owning root in the descriptor, after the final call.
+        unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+        drop(made.unwrap());
+        super::exit_save::finish();
+        assert_eq!(calls.get(), 1, "driver retry after blob rejection");
+        assert_eq!(bytes.get() > 0, warm);
+        assert!(blobs::on_disk(&key));
+        // SAFETY: own live debug device.
+        assert_eq!(unsafe { info.GetNumStoredMessages() }, 0);
+        println!("B580 depth key={key} warm={warm} accepted_blob_bytes={} calls=1", bytes.get());
+        return;
+    }
+    let dir = env::temp_dir().join(format!("arc-depth-{}-{:x}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir(&dir).unwrap();
+    for phase in ["save", "reload"] {
+        let out = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "pipeline::host::arc_depth_blob_restart", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(DIR, &dir).env("ARC_TEST_DEPTH_BLOB_PHASE", phase).output().unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        println!("{log}");
+        assert!(out.status.success() && log.contains("1 passed"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A stream subobject: its type, then its description, pointer-aligned.

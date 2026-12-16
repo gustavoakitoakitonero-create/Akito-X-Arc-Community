@@ -104,6 +104,7 @@ fn may_grow(live: u64, kept: u64, size: u64) -> bool {
 struct Now<H> {
     heap: H,
     next: u64,
+    idle_since: Option<u64>,
     book: Arc<Book>,
 }
 
@@ -115,6 +116,21 @@ struct Slabs<H> {
 }
 
 impl<H: Clone> Slabs<H> {
+    // A Placed ticket owns a share of this exact Book, even when a newer
+    // slab has been opened. Never infer emptiness from the global count.
+    fn retire_idle(&mut self, now: u64, delay: u64) -> Option<Now<H>> {
+        let n = self.now.as_mut()?;
+        if Arc::strong_count(&n.book) != 1 {
+            n.idle_since = None;
+            return None;
+        }
+        let since = *n.idle_since.get_or_insert(now);
+        if now.saturating_sub(since) < delay {
+            return None;
+        }
+        self.now.take()
+    }
+
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
@@ -128,6 +144,7 @@ impl<H: Clone> Slabs<H> {
             && let Some((at, end)) = fit(n.next, bytes)
         {
             n.next = end;
+            n.idle_since = None;
             counts.live.fetch_add(bytes, Relaxed);
             let placed = Placed {
                 book: n.book.clone(),
@@ -152,6 +169,7 @@ impl<H: Clone> Slabs<H> {
         self.now = Some(Now {
             heap: heap.clone(),
             next: end,
+            idle_since: None,
             book,
         });
         Some((heap, at, placed))
@@ -163,10 +181,28 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     now: None,
 });
 
+// Independent implementation of the VODKA 11a5c0cf A/B switch. Only the
+// fallback slab is optional; shadow.rs still creates a committed copy.
+fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !matches!(
+        std::env::var("LARP_COPY_SLAB").unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off"
+    ))
+}
+
+pub(crate) fn trim_idle(now: u64, delay: u64) {
+    let retired = SLABS.lock().unwrap_or_else(|e| e.into_inner()).retire_idle(now, delay);
+    drop(retired); // COM release outside SLABS. No reuse of previously placed bytes.
+}
+
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !enabled() {
+        return None;
+    }
     SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -231,6 +267,57 @@ mod tests {
     fn the_largest_copy_fits_a_fresh_heap_many_times() {
         const { assert!(LARGEST <= HEAP / 16) };
         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+    }
+
+    #[test]
+    fn idle_slab_reuse_restarts_grace_and_last_ticket_blocks_retirement() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let a = slabs.place(1, || Some(1)).unwrap();
+        assert!(slabs.retire_idle(1_000, 2_000).is_none());
+        drop(a);
+        assert!(slabs.retire_idle(2_000, 2_000).is_none());
+        let b = slabs.place(1, || unreachable!()).unwrap();
+        assert!(slabs.retire_idle(5_000, 2_000).is_none());
+        drop(b);
+        assert!(slabs.retire_idle(6_000, 2_000).is_none());
+        assert!(slabs.retire_idle(7_999, 2_000).is_none());
+        let retired = slabs.retire_idle(8_000, 2_000).unwrap();
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        drop(retired);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(slabs.place(1, || Some(2)).unwrap().0, 2);
+    }
+
+    #[test]
+    #[ignore = "isolated B580; run both LARP_COPY_SLAB policies separately with the debug layer"]
+    fn arc_owned_slab_lifetime() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue;
+        let host = crate::host::host().unwrap();
+        assert!(host.is_arc_b580());
+        let info: ID3D12InfoQueue = host.device.cast().unwrap();
+        let placement = place(ALIGN);
+        assert_eq!(placement.is_some(), enabled());
+        let view = placement.as_ref().map(|(heap, offset, _)| (heap, *offset));
+        let buffer = host.owned_title_buffer(ALIGN, view).unwrap();
+        if let Some((heap, _, _)) = &placement {
+            assert!(crate::poolheap::hold(&buffer, heap));
+        }
+        trim_idle(1, 2_000);
+        trim_idle(3_000, 2_000);
+        assert_eq!(COUNTS.kept.load(Relaxed), if enabled() { HEAP } else { 0 });
+        // SAFETY: own live buffer, no pending GPU work.
+        assert_ne!(unsafe { buffer.GetGPUVirtualAddress() }, 0);
+        drop(buffer);
+        drop(placement);
+        trim_idle(4_000, 2_000);
+        trim_idle(6_000, 2_000);
+        assert_eq!(COUNTS.live.load(Relaxed), 0);
+        assert_eq!(COUNTS.kept.load(Relaxed), 0);
+        // SAFETY: live D3D12 debug device.
+        assert_eq!(unsafe { info.GetNumStoredMessages() }, 0);
+        println!("B580 slab={} charge_after_idle=0 debug_messages=0", enabled());
     }
 
     #[test]

@@ -136,6 +136,7 @@ struct List {
     thin: thin::Front,
     /// Cost of the current native part only. Private tail, outside title ABI.
     arc_units: u32,
+    arc_span: arc_part::Span,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -491,6 +492,7 @@ fn cut(this: This, wait: ValueWait) {
         list.earlier.push(Part { waits, host: done });
     }
     list.arc_units = 0;
+    list.arc_span.new_part();
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -609,6 +611,7 @@ fn continue_recording(list: &mut List, fresh: crate::host::HostList, open: Vec<c
         list.earlier.push(Part { waits, host: done });
     }
     list.arc_units = 0;
+    list.arc_span.new_part();
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -936,6 +939,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         syncs: std::sync::atomic::AtomicU32::new(0),
         thin: thin::Front::default(),
         arc_units: 0,
+        arc_span: Default::default(),
     })
 }
 
@@ -989,6 +993,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.arc_units = 0;
+        list.arc_span = Default::default();
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1297,11 +1302,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let Some(list) = host_list(this) else {
         return;
     };
+    use windows::core::Interface;
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1340,6 +1346,35 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+// Adapted from LarpCity #6533, ExzoTikStyle (f9b22d54, GPL-3.0-or-later).
+// Preserve different mips/slices and disjoint atlas updates. End points
+// are exclusive. Widen the destination coordinates before adding extents.
+fn conflicts_on_texture(dst: u32, src: u32, origin: [u32; 3], region: Option<[u32; 6]>) -> bool {
+    if dst != src { return false; }
+    let Some(b) = region else { return true };
+    if (0..3).any(|i| b[i] >= b[i + 3]) { return true; }
+    (0..3).all(|i| {
+        let end = u64::from(origin[i]) + u64::from(b[i + 3] - b[i]);
+        origin[i] < b[i + 3] && end > u64::from(b[i])
+    })
+}
+
+#[test]
+fn arc_copy_aliases_preserve_disjoint_regions() {
+    assert!(!conflicts_on_texture(1, 0, [0; 3], None));
+    assert!(conflicts_on_texture(0, 0, [0; 3], None));
+    assert!(conflicts_on_texture(0, 0, [0; 3], Some([0; 6])));
+    let area = Some([2, 2, 2, 6, 6, 6]);
+    assert!(conflicts_on_texture(4, 4, [5; 3], area));
+    for axis in 0..3 {
+        let mut dst = [3; 3];
+        dst[axis] = 6;
+        assert!(!conflicts_on_texture(4, 4, dst, area));
+    }
+    assert!(conflicts_on_texture(1, 1, [u32::MAX - 1, 0, 0],
+        Some([u32::MAX - 5, 0, 0, u32::MAX, 1, 1])));
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -1439,6 +1474,13 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if to.as_raw() == texture.as_raw() && dst.kind == 0 && src.kind == 0 {
+            // SAFETY: same optional six-word box borrowed by CopyTextureRegion.
+            let region = unsafe { source_box.as_ref() }.copied();
+            if conflicts_on_texture(dst.footprint.offset as u32, src.footprint.offset as u32, [x, y, z], region) {
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1473,7 +1515,13 @@ extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    const _: () = {
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        assert!(std::mem::offset_of!(CopyLocation, footprint) == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous));
+        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
+        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
+        assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
+    };
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list; both locations in the host's layout, naming
@@ -1728,6 +1776,8 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+mod arc_resolve;
+
 extern "system" fn resolve(
     this: This,
     dst: This,
@@ -1740,11 +1790,10 @@ extern "system" fn resolve(
     arc_part::before(this, 1);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            crate::resource::host_copy(dst),
+            crate::resource::host_copy(src),
         )
     {
-        use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
         };
@@ -1755,8 +1804,25 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
-        uses(list, dst, RESOLVE_DEST);
-        uses(list, src, RESOLVE_SOURCE);
+        // SAFETY: hold the same host allocations through validation and recording.
+        let (a,b) = unsafe { (to.texture.GetDesc(), from.texture.GetDesc()) };
+        let region = match arc_resolve::plan((&a,to.shape(),dst_sub), (&b,from.shape(),src_sub)) {
+            Err(reason) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::error!(reason, dst_sub, src_sub, "Invalid MSAA resolve"));
+                return;
+            }
+            Ok(Some(rect)) => match list.list.cast::<ID3D12GraphicsCommandList1>() {
+                Ok(list1) => Some((list1, rect)),
+                Err(e) => {
+                    tracing::error!(?e, "Region resolve unavailable");
+                    return;
+                }
+            },
+            Ok(None) => None,
+        };
+        list.uses(dst, &to, RESOLVE_DEST);
+        list.uses(src, &from, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
@@ -1764,19 +1830,9 @@ extern "system" fn resolve(
         list.bump_indirect_epoch();
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
+            let (to, from) = (&to.texture, &from.texture);
+            if let Some((list1, rect)) = region {
                 list1.ResolveSubresourceRegion(
                     to,
                     dst_sub,
@@ -1788,6 +1844,8 @@ extern "system" fn resolve(
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
+            } else {
+                list.list.ResolveSubresource(to, dst_sub, from, src_sub, format);
             }
         }
     }
@@ -1862,6 +1920,8 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    let planes = flags & 3;
+    if planes == 0 { return; }
     arc_part::before(this, 1);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1902,7 +1962,7 @@ extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(planes as i32), depth, stencil, rects)
     };
 }
 
@@ -2053,6 +2113,20 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     }
 }
 
+fn query_span(offset: u64, count: u64, stride: u64, size: u64) -> bool {
+    offset.is_multiple_of(8) && count.checked_mul(stride)
+        .and_then(|len| offset.checked_add(len)).is_some_and(|end| end <= size)
+}
+
+#[test]
+fn arc_resolve_limits() {
+    assert!(query_span(8, 2, 88, 184));
+    assert!(!query_span(8, 2, 88, 183));
+    assert!(!query_span(4, 1, 8, 16));
+    assert!(!query_span(u64::MAX - 7, 1, 8, u64::MAX));
+    assert!(!query_span(0, u64::MAX, 88, u64::MAX));
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Occlusion
 /// counts (0) of an occlusion heap are the answers the host counted
@@ -2075,13 +2149,14 @@ extern "system" fn resolve_queries(
     offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
+    if count == 0 || first.checked_add(count).is_none() || !offset.is_multiple_of(8) { return; }
     arc_part::before(this, 1);
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !query_span(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -2101,7 +2176,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !query_span(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -2450,7 +2525,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        super::arc_part::before(this, 8);
+        super::arc_part::before_mesh(this);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -2470,7 +2545,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        super::arc_part::before(this, 8);
+        super::arc_part::before_mesh(this);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
@@ -2571,6 +2646,7 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    if max == 0 { return; }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
@@ -2589,7 +2665,10 @@ extern "system" fn execute_indirect(
         indirect_inputs(args, address, !count.is_null(), counter)
     };
     let result = match inputs {
-        Ok(_) if max == 0 => return,
+        // Validate even unmodified GPU records. Kind 105 has already been
+        // normalized to dispatch by indirect_inputs. Never clamp a valid max.
+        Ok((kind, _)) if crate::indirect::record_bytes(kind, stride, max).is_none() =>
+            Err(IndirectDrop::SignatureLayout),
         Ok((kind, address)) => {
             arc_part::before(this, arc_part::weight(kind));
             let mut outcome = Err(IndirectDrop::NoHostList);

@@ -64,6 +64,14 @@ fn is_mouse_button(vk: u8) -> bool {
 /// release is the real button-up.
 static LATCHED: AtomicU32 = AtomicU32::new(0);
 
+// VODKA 0585b408, adapted for two independent consumers. A quick focus
+// round trip can be invisible to a foreground-window poll.
+static FOCUS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn focus_epoch() -> u64 {
+    FOCUS_EPOCH.load(Acquire)
+}
+
 fn latched(vk: u8) -> bool {
     LATCHED.load(Relaxed) & (1 << vk) != 0
 }
@@ -1209,6 +1217,7 @@ pub(crate) fn hides_cursor() -> bool {
 
 #[derive(Default)]
 struct Mouse {
+    epoch: u64,
     window: usize,
     velocity: [f32; 2],
     stick: [f32; 2],
@@ -1489,8 +1498,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         crate::native_actions::clear_wheel();
         return Some(PadState::default());
     }
-    if m.window != hwnd as usize {
-        *m = Mouse { window: hwnd as usize, ..Default::default() };
+    let epoch = focus_epoch();
+    if m.window != hwnd as usize || m.epoch != epoch {
+        *m = Mouse { epoch, window: hwnd as usize, ..Default::default() };
     }
     // The mouse buttons held now, a bit per virtual key.
     // SAFETY: plain Win32 queries.
@@ -1763,6 +1773,12 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if message == wm::WM_KILLFOCUS {
+        forget_buttons();
+        REBIND_MOUSE_VK.store(0, Release);
+        *wheel() = Wheel::default();
+        FOCUS_EPOCH.fetch_add(1, Release);
+    }
     if !enabled() {
         return None;
     }

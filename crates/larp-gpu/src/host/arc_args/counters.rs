@@ -99,6 +99,23 @@ impl Counters {
 #[test]
 #[ignore = "isolated B580 with Debug Layer"]
 fn arc_b580_stats_direct() {
+    stats_direct(None);
+}
+
+#[test]
+#[ignore = "isolated B580 with Debug Layer and enhanced barriers"]
+fn arc_b580_common_indirect() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = super::super::TEST_VALIDATION_MESSAGES.load(Relaxed);
+    assert!(super::super::host().unwrap().messages.is_some());
+    for reverse in [false, true] {
+        stats_direct(Some(reverse));
+    }
+    assert_eq!(super::super::TEST_VALIDATION_MESSAGES.load(Relaxed), before);
+}
+
+#[cfg(test)]
+fn stats_direct(producer: Option<bool>) {
     use super::super::{PLANE_CORNERS, compile, host, root_signature_from_params};
     use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -167,10 +184,41 @@ fn arc_b580_stats_direct() {
                 &mut sig,
             )
             .unwrap();
-        let (args, ptr) = gpu.upload_buffer(Pool::Diagnostics, 16).unwrap();
-        std::ptr::copy_nonoverlapping([3u32, 14, 0, 0].as_ptr(), ptr.cast::<u32>(), 4);
         // Match draw.rs. A list with no recorded work may be folded away.
         list.note_gpu_work();
+        let mut producer_objects = None;
+        let args = if let Some(reverse) = producer {
+            let args = gpu.uav_buffer(Pool::Diagnostics, 16).unwrap();
+            let param = super::super::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0);
+            let cs_root = root_signature_from_params(&gpu.device, &[param]).unwrap();
+            let code = compile(
+                "RWByteAddressBuffer args : register(u0); [numthreads(1,1,1)] void write_args(){ args.Store4(0,uint4(3,14,0,0)); }",
+                s!("write_args"), s!("cs_5_1"),
+            ).unwrap();
+            let cs: ID3D12PipelineState = gpu.device.CreateComputePipelineState(
+                &D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&cs_root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                }
+            ).unwrap();
+            cmd.SetComputeRootSignature(&cs_root);
+            cmd.SetPipelineState(&cs);
+            cmd.SetComputeRootUnorderedAccessView(0, args.GetGPUVirtualAddress());
+            cmd.Dispatch(1, 1, 1);
+            crate::barriers::Batch::test_common_pair(&list.list7, reverse);
+            cmd.SetPipelineState(&pso);
+            producer_objects = Some((cs, cs_root));
+            println!("compute -> COMMON -> indirect, retained pair, reverse={reverse}");
+            args
+        } else {
+            let (args, ptr) = gpu.upload_buffer(Pool::Diagnostics, 16).unwrap();
+            std::ptr::copy_nonoverlapping([3u32, 14, 0, 0].as_ptr(), ptr.cast::<u32>(), 4);
+            args
+        };
         a.begin(&list);
         cmd.ExecuteIndirect(sig.as_ref().unwrap(), 1, &args, 0, None, 0);
         a.clone().end(&list);
@@ -188,6 +236,7 @@ fn arc_b580_stats_direct() {
             assert_eq!((c.IAVertices, c.IAPrimitives), (3 * n, n));
         }
         list.release();
+        drop(producer_objects);
     }
     assert!(gpu.log_messages().is_none());
 }

@@ -70,7 +70,10 @@
 //!   (`crate::pager`, [`released`]), whatever the memory was handed out
 //!   for. A released piece's space, and an own buffer's slots, are free
 //!   again once the host submissions started before the release have
-//!   finished. The title releases memory and waits for no GPU work, and
+//!   finished. A suballocation with an accepted copy still in the CPU queue
+//!   also waits for the submission that actually drains that batch. Holding
+//!   the parent buffer alone protects neither the units nor their mappings.
+//!   The title releases memory and waits for no GPU work, and
 //!   nothing of its ties a release to the lists that name the buffer:
 //!   a list it recorded before a release and sends after the rest reads
 //!   what the space holds by then, as the console's card reads memory the
@@ -212,8 +215,10 @@ fn kind_of(vtable: usize) -> Kind {
 }
 
 struct Piece {
-    /// Which making this is (a copy queued for an older one is dropped).
+    /// Which making this is (reject a stale producer before enqueue).
     id: u64,
+    /// Last accepted upload batch. Zero until the first enqueue.
+    upload_batch: u64,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
     offset: u64,
@@ -265,6 +270,7 @@ enum Rest {
 }
 
 struct Upload {
+    capacity: u64,
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
@@ -284,8 +290,15 @@ struct State {
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
+    /// Copies ready to submit. The budget also includes ranges whose workers
+    /// left the state lock to fill them but have not enqueued them yet.
     copies: Vec<crate::host::CopyUp>,
+    /// A submission can drain twice. Use a batch identity, not STARTED+1.
+    drained_batch: u64,
+    /// Suballocations released between enqueue and take. Move into
+    /// `resting` under the same lock as the batch handoff.
+    pending_units: Vec<Rest>,
+    protected_units: u64,
     bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
@@ -297,6 +310,8 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+#[cfg(test)]
+pub(crate) mod arc_rect;
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -512,7 +527,24 @@ impl State {
         let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
+        // A stand-alone allocation cannot alias the next one: CopyUp owns
+        // its resource. Only ranges of shared buffers require a second owner.
+        if !own && p.upload_batch > self.drained_batch {
+            self.pending_units.push(rest);
+            self.protected_units += 1;
+            if self.protected_units.is_power_of_two() {
+                tracing::info!(events = self.protected_units, piece = p.id, batch = p.upload_batch,
+                    slot = p.slot, offset = p.offset, bytes = p.len, started,
+                    "Arc geometry: retained pending upload destination");
+            }
+        } else {
+            self.resting.push_back((started, rest));
+        }
+    }
+
+    fn handoff_destinations(&mut self, submission: u64) {
+        self.drained_batch = self.drained_batch.checked_add(1).expect("geometry batch overflow");
+        self.resting.extend(self.pending_units.drain(..).map(|rest| (submission, rest)));
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -529,7 +561,7 @@ impl State {
             };
         }
         let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
+        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > a.capacity) {
             match made {
                 Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
                 _ => return Err(Want::Upload),
@@ -540,7 +572,7 @@ impl State {
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
+        // SAFETY: inside the upload buffer's mapping (a.capacity bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -572,9 +604,10 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+            let capacity = crate::heaps::arc_upload::arena(UPLOAD);
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, capacity)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
+            Made::Upload(Upload { buffer, data, used: 0, capacity })
         }
     })
 }
@@ -595,10 +628,26 @@ fn upload(len: u64) -> Option<Cut> {
             Err(want) => want,
         }
     };
+    // No queue lock while waiting. Another producer may already have
+    // installed the replacement. Each caller must cut its own aligned slice.
+    static REFILL: crate::heaps::refill::Gate = crate::heaps::refill::Gate::new();
+    let refill = if matches!(want, Want::Upload) { REFILL.enter() } else { None };
+    if matches!(want, Want::Upload) && (refill.is_some() || REFILL.enabled()) {
+        let mut g = state();
+        let s = g.get_or_insert_with(State::default);
+        if let Ok((cut, _)) = s.cut(len, None) {
+            return Some(cut);
+        }
+    }
+    #[cfg(test)]
+    if matches!(want, Want::Upload) {
+        REFILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let made = make_upload(want)?;
     let mut g = state();
     let (cut, spare) = g.get_or_insert_with(State::default).cut(len, Some(made)).ok()?;
     drop(g);
+    drop(refill);
     drop(spare);
     Some(cut)
 }
@@ -703,6 +752,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             address,
             Piece {
                 id,
+                upload_batch: 0,
                 slot,
                 offset,
                 len: plen,
@@ -774,7 +824,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -784,12 +834,16 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+    let Some(piece) = s.pieces.get_mut(&address).filter(|p| p.id == id) else {
+        release_room(g, len as u64);
         return;
     };
-    let (to, offset_in) = to;
+    let Some(buffer_to) = s.buffers.get(&piece.slot) else {
+        release_room(g, len as u64);
+        return;
+    };
+    let (to, offset_in) = (buffer_to.resource.clone(), piece.offset);
+    piece.upload_batch = s.drained_batch.checked_add(1).expect("geometry batch overflow");
     s.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
@@ -820,26 +874,43 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).bytes += len;
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+// Reservation lifetime follows ExzoTikStyle, larpcity/larp#6855 (GPL-3.0).
+// Publish the reduction before waking producers. A cancelled request can
+// free the last outstanding reservation even when there is no submission.
+fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+    if len == 0 { return; }
+    let s = g.as_mut().expect("a reserved upload has a state");
+    s.bytes = s.bytes.checked_sub(len).expect("piece upload released twice");
+    drop(g);
+    DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+pub(crate) fn take(submission: u64) -> Vec<crate::host::CopyUp> {
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
     s.settle();
     let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
-    if had != 0 {
-        DRAINED.notify_all();
+    if !copies.is_empty() {
+        s.handoff_destinations(submission);
     }
+    release_room(g, copies.iter().map(|upload| upload.len).sum());
     copies
+}
+
+#[test]
+fn arc_upload_budget_tracks_preparation_and_cancel() {
+    let budget = Mutex::new(Some(State { bytes: 8192, ..State::default() }));
+    let pending = || budget.lock().unwrap().as_ref().unwrap().bytes;
+    release_room(budget.lock().unwrap(), 0);
+    assert_eq!(pending(), 8192);
+    release_room(budget.lock().unwrap(), 1024 + 2048);
+    assert_eq!(pending(), 5120);
+    release_room(budget.lock().unwrap(), 4096);
+    assert_eq!(pending(), 1024);
+    release_room(budget.lock().unwrap(), 1024);
+    assert_eq!(pending(), 0);
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -963,19 +1034,70 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// where a program was declared to write the piece: its bytes on the card
 /// are not the system copy's), else `at`.
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
+    resolve_read(at, len, reader).0
+}
+
+// Submission-time ownership invariant adapted from ExzoTikStyle,
+// larpcity/larp#6285 (aef59fad, GPL-3.0). No ownership of a page or buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct RectOwner {
+    base: u64,
+    id: u64,
+    system: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RectError {
+    Released,
+    Reissued,
+    BeyondPayload,
+    Unreadable,
+}
+
+impl RectOwner {
+    // The pager enters STATE before reissuing even a partial slot. Only
+    // membership and copy_known are allowed under this guard. The caller
+    // waits for mappings before entry and expands after its release.
+    fn checked(&self, g: &Option<State>, len: usize) -> Result<(), RectError> {
+        let p = g.as_ref().and_then(|s| s.pieces.get(&self.base)).ok_or(RectError::Released)?;
+        if p.id != self.id {
+            return Err(RectError::Reissued);
+        }
+        if self.system.checked_sub(p.system).and_then(|start| start.checked_add(len)).is_none_or(|end| end > p.used) {
+            return Err(RectError::BeyondPayload);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn snapshot(self, dst: &mut Vec<u8>, len: usize) -> Result<(), RectError> {
+        if dst.len() < len {
+            self.checked(&state(), len)?;
+            dst.resize(len, 0);
+        }
+        let g = state();
+        self.checked(&g, len)?;
+        let ok = crate::safecopy::copy_known(self.system as *const u8, dst.as_mut_ptr(), len);
+        drop(g);
+        ok.then_some(()).ok_or(RectError::Unreadable)
+    }
+}
+
+/// Capture identity and the system address in the same lookup.
+pub(crate) fn resolve_read(at: u64, len: u64, reader: Reader) -> (u64, Option<RectOwner>) {
     if !holds(at, len) {
-        return at;
+        return (at, None);
     }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
-        return at;
+        return (at, None);
     };
     add(READS + reader as usize, 1);
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    p.system as u64 + (at - a)
+    let system = p.system + (at - a) as usize;
+    (system as u64, Some(RectOwner { base: *a, id: p.id, system }))
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -1357,7 +1479,7 @@ pub(crate) fn report(frames: f64) {
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
-            s.resting.len(),
+            s.resting.len() + s.pending_units.len(),
             s.bytes,
         )
     });
@@ -1514,4 +1636,44 @@ pub(crate) fn report(frames: f64) {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
     }
+}
+
+#[cfg(test)]
+static REFILL_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[test]
+#[ignore = "Arc B580, isolated fresh process with debug layer"]
+fn arc_refill_geometry() {
+    use windows::core::Interface;
+    let host = crate::host::host().unwrap();
+    assert!(host.is_arc_b580());
+    let info: windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue = host.device.cast().unwrap();
+    let enabled = std::env::var("LARP_ARC_UPLOAD_REFILL").as_deref() == Ok("1");
+    assert_eq!(std::env::var("LARP_ARC_PC_GROW").as_deref(), Ok("1"));
+    let before = crate::host::private_bytes();
+    let barrier = std::sync::Barrier::new(12);
+    let mut cuts = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..12).map(|_| scope.spawn(|| {
+            barrier.wait();
+            let (buf, off, _) = upload(524287).unwrap();
+            (buf, off)
+        })).collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+    });
+    cuts.sort_by_key(|(_, off)| *off);
+    for (i, (buf, off)) in cuts.iter().enumerate() {
+        assert_eq!(*off, (i as u64) << 19);
+        assert_eq!(buf.as_raw(), cuts[0].0.as_raw());
+    }
+    let calls = REFILL_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+    let live = crate::host::private_bytes();
+    let distinct = cuts.len();
+    drop(cuts);
+    let released = crate::host::private_bytes();
+    println!("B580 refill enabled={enabled} arena_requests={calls} distinct_slices={distinct} private_before={before} private_live={live} private_after_views={released}");
+    if enabled {
+        assert_eq!(calls, 1);
+    }
+    // SAFETY: debug device and the tested buffers are still live.
+    assert_eq!(unsafe { info.GetNumStoredMessages() }, 0);
 }

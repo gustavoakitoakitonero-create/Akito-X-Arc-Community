@@ -3,7 +3,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
@@ -139,10 +139,60 @@ struct Fence {
     /// fence rewinds cannot wake a waiter registered after a rewind.
     /// Strict leaf lock with respect to Win32 `SetEvent` (which runs unlocked
     /// unless TLS is already tearing down).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    waiters: Mutex<Vec<(u64, Completion)>>,
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
+}
+
+// ExzoTikStyle, larpcity/larp#6859. Latch a *particular* wait rather than
+// a global high-water mark. A later registration must see a rewind.
+enum Completion {
+    Event(usize),
+    Threshold(Arc<AtomicBool>),
+}
+
+impl Fence {
+    fn subscribe(&self, target: u64, behind: bool) -> Option<Arc<AtomicBool>> {
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if !behind && self.value.load(Ordering::Acquire) >= target {
+            return None;
+        }
+        let latch = Arc::new(AtomicBool::new(false));
+        waiters.push((target, Completion::Threshold(latch.clone())));
+        Some(latch)
+    }
+
+    fn unsubscribe(&self, latch: &Arc<AtomicBool>) {
+        if !latch.load(Ordering::Acquire) {
+            self.waiters.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, w)|
+                !matches!(w, Completion::Threshold(x) if Arc::ptr_eq(x, latch)));
+        }
+    }
+}
+
+pub(crate) struct QueueWait {
+    pub(crate) fence: FenceRef,
+    pub(crate) target: u64,
+    latch: Arc<AtomicBool>,
+}
+
+impl QueueWait {
+    pub(crate) fn register(this: This, target: u64, behind: bool) -> Option<Self> {
+        let latch = fence(this).subscribe(target, behind)?;
+        Some(Self { fence: FenceRef::retain(this), target, latch })
+    }
+
+    pub(crate) fn met(&self) -> bool {
+        // Title writes may also reach the value directly at bottom-of-pipe.
+        value(self.fence.as_this()) >= self.target || self.latch.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for QueueWait {
+    fn drop(&mut self) {
+        fence(self.fence.as_this()).unsubscribe(&self.latch);
+    }
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -250,6 +300,12 @@ extern "system" fn release(this: This) -> u32 {
 pub(crate) struct FenceRef(usize);
 
 impl FenceRef {
+    #[cfg(test)]
+    pub(crate) fn adopt_test_reference(this: This) -> Self {
+        assert!(!this.is_null());
+        Self(this as usize)
+    }
+
     pub(crate) fn retain(this: This) -> Self {
         object::add_ref(this);
         Self(this as usize)
@@ -295,23 +351,18 @@ impl Fence {
                 return S_OK;
             }
         }
-        // If a rewind was observed (odd `seq0` or `rewind_seq` changed across
-        // the fast-path check), re-check under `waiters` before calling
-        // `settle` so a rewind that still leaves `value` reached (e.g. `9 -> 3`
-        // while waiting for `2`) returns `S_OK` without needlessly settling.
-        if (seq0 & 1) != 0 || self.rewind_seq.load(Ordering::Acquire) != seq0 {
-            let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            if self.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            drop(waiters);
-        }
+        // Revalidate under the publisher lock. Settle can itself publish
+        // both the target and a lower value before returning.
+        let Some(latch) = self.subscribe(value, false) else { return S_OK };
         settle();
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        let _waiters = self
+        let done = self
             .changed
-            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
+            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value
+                && !latch.load(Ordering::Acquire))
             .unwrap_or_else(|e| e.into_inner());
+        drop(done);
+        self.unsubscribe(&latch);
         S_OK
     }
 }
@@ -368,7 +419,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         }
         return S_OK;
     }
-    waiters.as_mut().unwrap().push((value, event as usize));
+    waiters.as_mut().unwrap().push((value, Completion::Event(event as usize)));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
@@ -401,17 +452,17 @@ pub(crate) fn set(this: This, value: u64) {
         {
             let list = waiters.as_mut().unwrap();
             if !list.is_empty() {
-                list.retain(|&(wanted, event)| {
-                    let reached = wanted <= value;
-                    if reached {
-                        if inline_len < inline.len() {
-                            inline[inline_len] = event;
+                list.retain(|(wanted, waiter)| {
+                    if *wanted > value { return true; }
+                    match waiter {
+                        Completion::Threshold(latch) => latch.store(true, Ordering::Release),
+                        Completion::Event(event) if inline_len < inline.len() => {
+                            inline[inline_len] = *event;
                             inline_len += 1;
-                        } else {
-                            overflow.push(event);
                         }
+                        Completion::Event(event) => overflow.push(*event),
                     }
-                    !reached
+                    false
                 });
             }
         }
@@ -596,6 +647,51 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         true
+    }
+
+    #[test]
+    fn arc_fence_settle_pulse_is_not_lost() {
+        let f = Arc::new(TestFence::new(0));
+        let worker = f.clone();
+        let (send, recv) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let p = worker.ptr();
+            let result = fence(p).wait_null_event_with(12, || {
+                set(p, 12);
+                set(p, 1);
+            });
+            send.send(result).unwrap();
+        });
+        let result = recv.recv_timeout(Duration::from_secs(2));
+        if result.is_err() { set(f.ptr(), 12); }
+        waiter.join().unwrap();
+        assert_eq!(result, Ok(S_OK));
+        assert_eq!(value(f.ptr()), 1);
+        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn arc_queued_fence_registration_cancellation_and_direct_write() {
+        let f = TestFence::new(10);
+        let p = f.ptr();
+        assert!(QueueWait::register(p, 9, false).is_none());
+        let queued = QueueWait::register(p, 9, true).unwrap();
+        set(p, 2);
+        assert!(!queued.met());
+        let cancelled = QueueWait::register(p, 9, false).unwrap();
+        let higher = QueueWait::register(p, 11, false).unwrap();
+        drop(cancelled);
+        assert_eq!(fence(p).waiters.lock().unwrap().len(), 2);
+        set(p, 9);
+        set(p, 1);
+        assert!(queued.met());
+        assert!(!higher.met());
+        let next = QueueWait::register(p, 9, false).unwrap();
+        assert!(!next.met());
+        fence(p).value.store(11, Ordering::Release);
+        assert!(next.met() && higher.met());
+        drop((queued,next,higher));
+        assert!(fence(p).waiters.lock().unwrap().is_empty());
     }
 
     #[test]

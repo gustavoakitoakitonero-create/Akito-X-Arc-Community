@@ -150,7 +150,8 @@ impl Mirror {
     }
 }
 
-const MOST_OBJECTS: usize = 16_384;
+// LarpCity #6195, ExzoTikStyle. This is a queue charge, not measured residency.
+const MOST_OBJECTS: usize = 4096;
 const MOST_BYTES: u64 = 64 << 20;
 const SLICE: usize = 256;
 
@@ -176,6 +177,18 @@ static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
 });
 static WAKE: Condvar = Condvar::new();
 
+fn release_charge(bytes: u64) -> u64 {
+    if bytes == 0 { MOST_BYTES / 64 } else { bytes.max(4096) }
+}
+
+#[test]
+fn arc_reaper_charge_bounds_unknowns() {
+    assert_eq!(release_charge(0) * 64, MOST_BYTES);
+    assert_eq!(release_charge(1), 4096);
+    assert_eq!(release_charge(65536), 65536);
+    assert!(release_charge(u64::MAX) > MOST_BYTES);
+}
+
 fn last_bytes(resource: &ID3D12Resource) -> u64 {
     if crate::host::references(resource) != 1 {
         return 0;
@@ -185,8 +198,10 @@ fn last_bytes(resource: &ID3D12Resource) -> u64 {
     if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         return desc.Width;
     }
-    let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
-    texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
+    let texels = desc.Width.saturating_mul(u64::from(desc.Height))
+        .saturating_mul(u64::from(desc.DepthOrArraySize))
+        .saturating_mul(u64::from(desc.SampleDesc.Count.max(1)));
+    texels.saturating_mul(if desc.MipLevels > 1 { 16 } else { 12 }) / 3
 }
 
 fn reaper() {
@@ -259,27 +274,38 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
     if resources.peek().is_none() || !start_reaper() {
         return;
     }
-    let items: Vec<_> = resources
-        .map(|resource| Reaped {
-            bytes: last_bytes(&resource),
+    // #6195: never materialize the entire fence-complete tail just to
+    // discover the backlog is full. Run iterator drops outside BACKLOG.
+    let mut items = Vec::new();
+    while resources.peek().is_some() {
+        items.extend(resources.by_ref().take(SLICE).map(|resource| Reaped {
+            bytes: release_charge(last_bytes(&resource)),
             resource,
-        })
-        .collect();
-    let mut overflow = Vec::new();
-    let mut backlog = lock(&BACKLOG);
-    for item in items {
-        if backlog.objects == MOST_OBJECTS || item.bytes > MOST_BYTES - backlog.bytes {
-            overflow.push(item);
-            continue;
-        }
-        backlog.objects += 1;
-        backlog.bytes += item.bytes;
-        backlog.pending.push_back(item);
+        }));
+        admit_slice(&mut items);
+        items.clear();
     }
-    let wake = !backlog.pending.is_empty();
+}
+
+fn admit_slice(items: &mut Vec<Reaped>) {
+    // No allocation for an overflow list. Move admitted entries out and
+    // release the rest only after unlocking, including shared COM refs.
+    let mut backlog = lock(&BACKLOG);
+    let mut wake = false;
+    let Backlog { pending, objects, bytes, .. } = &mut *backlog;
+    for item in items.extract_if(.., |item| {
+        if *objects >= MOST_OBJECTS || item.bytes > MOST_BYTES - *bytes {
+            return false;
+        }
+        *objects += 1;
+        *bytes += item.bytes;
+        true
+    }) {
+        pending.push_back(item);
+        wake = true;
+    }
     drop(backlog);
     if wake {
         WAKE.notify_one();
     }
-    drop(overflow);
 }

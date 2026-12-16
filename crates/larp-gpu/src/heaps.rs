@@ -58,7 +58,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 mod arc_pc;
-pub(crate) use arc_pc::{sample_pc_pressure, trim_pc_worker};
+pub(crate) mod refill;
+pub(crate) mod arc_upload;
+pub(crate) use arc_pc::{fallback_pc_pressure, retention, start_pc_pressure, trim_pc_worker};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
@@ -154,6 +156,7 @@ impl Kind {
 }
 
 struct Heap {
+    lifetime: u64,
     heap: ID3D12Heap,
     /// Its size ([`heap_size_of`] its kind).
     size: u64,
@@ -206,6 +209,22 @@ impl Drop for Growth {
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+// [free, empty, largest free range, pending growth] by heap kind. Never wait
+// for a submitter or touch a D3D resource from the QA observer.
+pub(crate) fn spare_snapshot() -> Option<[[u64; 4]; KINDS]> {
+    let pools = POOLS.try_lock().ok()?;
+    Some(std::array::from_fn(|i| {
+        let pool = &pools[i];
+        let mut row = [0, 0, 0, u64::from(pool.growth.is_some())];
+        for h in pool.heaps.iter().flatten() {
+            row[0] += h.free_bytes;
+            if h.empty() {row[1] += h.size;}
+            row[2] = row[2].max(h.free.values().copied().max().unwrap_or(0));
+        }
+        row
+    }))
+}
+
 fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -227,6 +246,8 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let coalesce = !kind.on_card() && arc_pc::coalesce();
+    let plan = if kind == Kind::Upload && coalesce { arc_upload::plan() } else { Default::default() };
+    let budget = if plan.wait { arc_upload::budget() } else { std::time::Duration::from_millis(32) };
     let mut deadline = None;
     let mut state = pools();
     let _growth = loop {
@@ -237,10 +258,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+                let mut fits = h.free.iter().filter(|&(_, &n)| n >= len);
+                let (&at, &n) = if plan.best { fits.min_by_key(|&(_, &n)| n) } else { fits.next() }?;
                 Some((h.free_bytes, i, at, n))
             })
-            .min_by_key(|&(free, ..)| free);
+            .min_by_key(|&(free, _, _, n)| (if plan.best { n } else { 0 }, free));
         if let Some((_, i, at, n)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
@@ -265,15 +287,19 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         let now = std::time::Instant::now();
         let end = *deadline.get_or_insert_with(|| {
             *followers = followers.saturating_add(1);
-            now + std::time::Duration::from_millis(32)
+            now + budget
         });
         let Some(remaining) = end.checked_duration_since(now).filter(|t| !t.is_zero()) else {
             drop(state);
+            if kind == Kind::Upload { arc_upload::STATS[4].fetch_add(1, Ordering::Relaxed); }
             tracing::warn!(kind = kind as usize, len, "Arc PC growth wait expired, use committed buffer");
             return None;
         };
         state = GREW[kind as usize].wait_timeout(state, remaining)
             .unwrap_or_else(|e| e.into_inner()).0;
+        if kind == Kind::Upload {
+            arc_upload::STATS[7].fetch_add(now.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
     };
     drop(state);
     let size = heap_size_of(kind);
@@ -297,7 +323,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
+    let pending = (!kind.on_card()).then(|| crate::pressure::Ticket::new(desc.SizeInBytes));
+    #[cfg(test)]
+    if kind == Kind::Upload { arc_upload::delay_one_grow(); }
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    drop(pending);
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -307,6 +337,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
+    if kind == Kind::Upload { arc_upload::STATS[8].fetch_add(size, Ordering::Relaxed); }
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || "a heap of placed buffers".into());
@@ -314,7 +345,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if size > len {
         free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: None };
+    let category = match kind {
+        Kind::ReadBack => "readback heap",
+        Kind::Upload => "upload heap",
+        Kind::Shared => "shared heap",
+        Kind::Card | Kind::CardTilesFixed => "local heap",
+    };
+    let lifetime = crate::hostmem::arc_commit::new(category, kind.place(), len, size);
+    let made = Heap { lifetime, heap: heap.clone(), size, free, free_bytes: size - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -357,6 +395,8 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        // Re-evaluate returned holes even if CreateHeap is still in the driver.
+        if pool.growth.is_some() { GREW[kind as usize].notify_all(); }
         if !h.empty() {
             return;
         }
@@ -375,6 +415,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
 
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
+        crate::hostmem::arc_commit::end(h.lifetime);
         crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -566,7 +607,7 @@ pub(crate) fn buffer(
         heap: number,
         at,
         len,
-        watch: crate::hostmem::arc_ranges::track(pool, &buffer, desc.Width, crate::hostmem::arc_ranges::Kind::Placed),
+        watch: crate::hostmem::arc_ranges::linked(pool, &buffer, desc.Width, crate::hostmem::arc_ranges::Kind::Placed, heap.as_raw() as usize, at),
     }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.

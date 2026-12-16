@@ -81,6 +81,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let requested_bytes=size;
     let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -161,6 +162,11 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     if !at.is_null() {
+        if size >= 8 << 20 && arc_commit_trace() {
+            tracing::info!(frame=larp_gpu::frame::current(), thread=?std::thread::current().id(), requested_bytes, size,
+                reserve=kind & MEM_RESERVE != 0, commit=kind & MEM_COMMIT != 0, on_demand,
+                base=at as usize,"Arc virtual request accepted");
+        }
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
     }
     if on_demand && !at.is_null() {
@@ -483,8 +489,16 @@ unsafe impl Send for Section {}
 // SAFETY: as above.
 unsafe impl Sync for Section {}
 
+fn arc_commit_trace()->bool {
+    static TRACE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *TRACE.get_or_init(||std::env::var("LARP_ARC_COMMIT_TRACE").as_deref()==Ok("1"))
+}
+
 impl Drop for Section {
     fn drop(&mut self) {
+        if self.2 >= 8 << 20 && arc_commit_trace(){
+            tracing::info!(frame=larp_gpu::frame::current(), thread=?std::thread::current().id(), bytes=self.2, section=self.0 as usize,"Arc section handle closing");
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
     }
@@ -697,6 +711,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
+    if size >= 8 << 20 && arc_commit_trace(){
+        tracing::info!(frame=larp_gpu::frame::current(), thread=?std::thread::current().id(),size,whole,pool,section=handle as usize,"Arc section created");
+    }
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
     let mut physical = physical();
     let first = physical.next_page;

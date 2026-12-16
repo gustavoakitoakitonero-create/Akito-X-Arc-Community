@@ -5,6 +5,10 @@
 //! buffers a host copy when a draw reads them (`shadow`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(test)]
+mod arc_alias;
+
+use crate::feature_query::FeatureQuery as _;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -297,7 +301,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
             };
             // SAFETY: a plain query into our own structure.
             let asked = unsafe {
-                host.device.CheckFeatureSupport(
+                host.device.check_feature(
                     D3D12_FEATURE_FORMAT_SUPPORT,
                     (&raw mut support).cast(),
                     size_of_val(&support) as u32,
@@ -1367,7 +1371,7 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// With `crate::formatviews` such a view of a pair its table casts is a
 /// view of the written texture itself ([`cast_at`]), and has no texture of
 /// its own.
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<Held> {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {
         return None;
@@ -1376,10 +1380,19 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one_texture(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    same_shape(&resource(other).desc, &r.desc).then_some(other)
+    // Resolve the current writer while the registry still protects its address.
+    // Never revive an object already being released. Drop the lock before
+    // shape validation: dropping the last Held may need the same registry.
+    let held = {
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let other = *targets.get(&(r.data() as u64))? as This;
+        // SAFETY: a target is removed under this lock before its storage is freed.
+        if !unsafe { object::add_ref_alive(other) } {
+            return None;
+        }
+        Held(other)
+    };
+    same_shape(&resource(held.get()).desc, &r.desc).then_some(held)
 }
 
 /// Whether `d` describes a texture of a counted level chain and layers
@@ -2078,7 +2091,7 @@ fn shape_of(
             && let Some(device) = &device
         {
             let asked =
-                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
+                device.check_feature(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
             if asked.is_err() {
                 info.PlaneCount = 1;
             }

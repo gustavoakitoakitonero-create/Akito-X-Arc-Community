@@ -23,7 +23,7 @@ function faultAddress(line, adapter) {
   return result
 }
 
-function meshIndirect(marker, address) {
+export function meshIndirect(marker, address) {
   // The host also records mesh-only pipelines. Never infer a missing
   // stage from the list of PSOs associated with the submission.
   const m=marker.match(/^indirect \[mesh ([\da-f]{16})(?:, pixel ([\da-f]{16}))?\] kind=10 max=(\d+) stride=(\d+)(?: mesh_args=(0x[\da-f]{1,16})\+(0x[\da-f]{1,16}) counted=(true|false))?$/i)
@@ -177,11 +177,12 @@ function stops(line, flights, address) {
 
 export function collectIncidents(text) {
   const incidents=[]
-  let s={}, flights=[]
+  let s={}, flights=[], primary=null
   const selected=new Map()
   for (const [i,l] of text.split(/\r?\n/).entries()) {
     const time=l.match(/\b\d{4}-\d\d-\d\dT[\d:.]+Z\b/)?.[0]
     if (l.includes('Akito X Arc build build=')) {
+      primary=null
       selected.clear()
       s={build:l.match(/BUILD-ID:([^;]+)/)?.[1]}
       flights=[]
@@ -295,7 +296,17 @@ export function collectIncidents(text) {
       const {partialLists,...row}=s
       if (partialLists?.length===1) Object.assign(row,partialLists[0])
       else if (partialLists) row.partialLists=partialLists
-      incidents.push({...row,at:time,line:i+1})
+      const report={...row,at:time,line:i+1}
+      // A fatal host error terminates this core. Concurrent workers may
+      // all log HUNG on the same removal. Only group a delimited run,
+      // and keep late DRED snapshots separate from the first observation.
+      if (primary && time && Date.parse(time)>=Date.parse(primary.at)
+          && Date.parse(time)-Date.parse(primary.at)<1000) {
+        ;(primary.concurrentReports??=[]).push(report)
+      } else {
+        incidents.push(report)
+        primary=s.build && time ? report : null
+      }
       s={}
       selected.clear()
       flights=[]

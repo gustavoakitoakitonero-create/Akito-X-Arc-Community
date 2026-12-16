@@ -533,7 +533,7 @@ pub(crate) fn dispatch(
         return Err(());
     };
     let exposure = crate::dlss::input_resource(list, d.exposure);
-    let observation = crate::arc_bench::rgb::before(list, d, color, output);
+    let observation = crate::arc_bench::rgb::before(list, d, color, output, depth, vectors);
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
     let flags = match s.initialised {
         Some(flags) => flags,
@@ -621,9 +621,11 @@ pub(crate) fn dispatch(
         descriptor_heap_offset: 0,
     };
     crate::cardzones::own(list, "layer: upscaler (XeSS)");
+    let timestamp = crate::cardzones::arc_pairs::sample(list, "xess", false);
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
+    if let Some(q) = timestamp { q.end(); }
     drop(s);
     if result < SUCCESS {
         crate::host::xess_failed(result, list.id(), d.render, d.upscale);
@@ -640,6 +642,23 @@ pub(crate) fn dispatch(
     if crate::arc_bench::rgb::enabled() {
         crate::arc_bench::rgb::capture_pair(list, d, color, output, observation);
     }
+    if crate::cardzones::arc_pairs::enabled() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let successful = CALLS.fetch_add(1, Relaxed) + 1;
+        if successful <= 3 || successful % 500 == 0 {
+            let shape = |r: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| {
+                // SAFETY: these resources are still held by the recording.
+                let desc = unsafe { r.GetDesc() };
+                (desc.Width, desc.Height, desc.Format.0)
+            };
+            let exposure_size = if exposure_texture.is_null() { None } else { exposure.map(shape) };
+            tracing::info!(successful, frame=crate::frame::current(), quality=ctx.quality, render=?d.render,
+                upscale=?d.upscale, color=?shape(color), depth=?shape(depth), motion=?shape(vectors),
+                exposure=?exposure_size, mask=!params.responsive_mask.is_null(), output=?shape(output),
+                "Arc XeSS recorded");
+        }
+    }
+    crate::dlss::record_aa("xess", ctx.quality, d.render, d.upscale);
     crate::arc_bench::xess_input(d.render);
     EVALUATED.fetch_add(1, Relaxed);
     Ok(())
@@ -694,6 +713,7 @@ mod tests {
     #[test]
     #[ignore = "requires a physical Intel Arc B580 and validated XeSS libraries"]
     fn arc_b580_xess_device() {
+        use crate::feature_query::FeatureQuery as _;
         use windows::Win32::Graphics::Direct3D12::*;
         let (_, desc) = crate::arc_adapter::hardware().into_iter().next().expect("DXGI adapter");
         assert_eq!((desc.VendorId, desc.DeviceId), (0x8086, 0xe20b));
@@ -704,8 +724,8 @@ mod tests {
         unsafe {
             let id = host.device.GetAdapterLuid();
             assert_eq!((id.HighPart, id.LowPart), (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
-            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut wave).cast(), size_of_val(&wave) as u32).unwrap();
-            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut dxr).cast(), size_of_val(&dxr) as u32).unwrap();
+            host.device.check_feature(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut wave).cast(), size_of_val(&wave) as u32).unwrap();
+            host.device.check_feature(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut dxr).cast(), size_of_val(&dxr) as u32).unwrap();
         }
         println!("B580 LUID {:08x}:{:08x}, WaveOps {} lanes {}-{}, DXR {:?}",
             desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart, wave.WaveOps.as_bool(),
@@ -715,7 +735,7 @@ mod tests {
             ($feature:ident, $value:expr) => {{
                 let mut data = $value;
                 // SAFETY: each pair below uses the matching feature structure.
-                unsafe { host.device.CheckFeatureSupport($feature, (&raw mut data).cast(), size_of_val(&data) as u32) }
+                unsafe { host.device.check_feature($feature, (&raw mut data).cast(), size_of_val(&data) as u32) }
                     .map(|_| data)
             }};
         }
@@ -735,10 +755,13 @@ mod tests {
         assert!(opts.ResourceBindingTier.0 >= 3);
         println!("{}", prepare().expect("XeSS on the actual D3D12 device"));
         let api = API.get().unwrap();
-        for (label, width, height) in [("quality", 1280, 720), ("balanced", 1114, 626), ("performance", 960, 540)] {
+        for (label, width, height) in [("NativeAA",1920,1080), ("Equilibrado720", 1280, 720), ("Reference432", 768, 432), ("balanced", 1114, 626), ("performance", 960, 540)] {
             let desc: [u32; 9] = [0, 0, 0, 0, 0x29, width, height, 1920, 1080];
             let (ctx, rc) = create(desc.as_ptr().cast());
             assert_eq!(rc, FFX_OK);
+            if width == 1920 { assert_eq!(ctx.quality, 106); }
+            if width == 1280 { assert_eq!(ctx.quality, 104); }
+            if width == 768 { assert_eq!(ctx.quality, 100); }
             let flags = init_flags(ctx.flags, false);
             let params = ctx.params(flags);
             let runtime = ctx.runtime.as_ref().unwrap();

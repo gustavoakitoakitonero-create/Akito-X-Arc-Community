@@ -1,5 +1,5 @@
-//! Bounded local gamepad walk for the Arc benchmark. Never presses an action
-//! button. The path is relative to the player's starting point and camera.
+//! Local QA input. The benchmark walk uses only sticks. The separate,
+//! opt-in story path can issue one bounded virtual-pad pulse per observation.
 use super::{KeyState, PadState, f10_open, host};
 use std::{
     path::PathBuf,
@@ -15,13 +15,94 @@ pub(super) enum Step {
     Advance,
     Walk,
     Cancel,
+    Pulse(PadState, u16),
+}
+
+fn pulse(name: &str) -> Option<Step> {
+    let mut p = PadState::default();
+    let ms = match name {
+        "forward" => {
+            p.left_y = 0.84;
+            1650
+        }
+        "jog" => {
+            p.left_y = 1.;
+            p.buttons = super::A;
+            1800
+        }
+        "backward" => {
+            p.left_y = -0.76;
+            1050
+        }
+        "left" => {
+            p.left_x = -0.88;
+            1100
+        }
+        "right" => {
+            p.left_x = 0.88;
+            1100
+        }
+        "look-left" => {
+            p.right_x = -0.60;
+            525
+        }
+        "look-right" => {
+            p.right_x = 0.60;
+            525
+        }
+        "look-up" => {
+            p.right_y = 0.42;
+            295
+        }
+        "look-down" => {
+            p.right_y = -0.42;
+            295
+        }
+        "vehicle" => {
+            p.buttons = super::Y;
+            280
+        }
+        "drive" => {
+            p.right_trigger = 0.53;
+            1200
+        }
+        "steer-left" | "steer-right" => {
+            p.left_x = if name == "steer-left" { -0.48 } else { 0.48 };
+            p.right_trigger = 0.35;
+            700
+        }
+        "brake" => {
+            p.left_trigger = 0.5;
+            545
+        }
+        "pause" => {
+            p.buttons = super::MENU;
+            140
+        }
+        "back" => {
+            p.buttons = super::B;
+            155
+        }
+        "up" => {
+            p.buttons = super::UP;
+            150
+        }
+        "down" => {
+            p.buttons = super::DOWN;
+            150
+        }
+        _ => return None,
+    };
+    Some(Step::Pulse(p, ms))
 }
 
 pub(super) struct Story {
     directory: PathBuf,
     next: u8,
     poll: Instant,
-    release: Option<Instant>,
+    release: Option<(Instant, PadState)>,
+    guided: bool,
+    suspended: bool,
 }
 
 impl Story {
@@ -45,11 +126,13 @@ impl Story {
             next: 1,
             poll: Instant::now(),
             release: None,
+            guided: std::env::var("LARP_ARC_GUIDED_QA").as_deref() == Ok("1"),
+            suspended: false,
         })
     }
 
     pub(super) fn take(&mut self, now: Instant) -> Option<Step> {
-        if self.next > 24 || now < self.poll {
+        if self.suspended || self.next > (if self.guided { 240 } else { 24 }) || now < self.poll {
             return None;
         }
         self.poll = now + Duration::from_millis(200);
@@ -69,8 +152,9 @@ impl Story {
         }
         match std::fs::read_to_string(path).ok()?.trim() {
             "advance" => Some(Step::Advance),
-            "walk" => Some(Step::Walk),
+            "walk" if !self.guided => Some(Step::Walk),
             "cancel" => Some(Step::Cancel),
+            name if self.guided => pulse(name),
             _ => None,
         }
     }
@@ -83,6 +167,18 @@ fn story(mut pad: PadState, keys: &[KeyState]) -> PadState {
     };
     let mut state = session.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
+    if state.suspended {
+        return pad;
+    }
+    if state.guided && (pad.pressed() || !keys.is_empty() || f10_open()) {
+        state.suspended = true;
+        state.release = None;
+        tracing::info!("Arc story: manual input, guided QA suspended");
+        return pad;
+    }
+    if state.release.is_some_and(|(end, _)| now >= end) {
+        state.release = None;
+    }
     let step = state.take(now);
     if step.is_none() && state.release.is_none() {
         return pad;
@@ -99,6 +195,12 @@ fn story(mut pad: PadState, keys: &[KeyState]) -> PadState {
         return pad;
     }
     if let Some(step) = step {
+        if state.release.is_some() || (state.guided && larp_gpu::arc_bench::route_time().is_some())
+        {
+            state.release = None;
+            tracing::warn!("Arc story: rejected overlapping pulse");
+            return pad;
+        }
         tracing::info!(
             ?step,
             frame = larp_gpu::frame::current(),
@@ -106,16 +208,26 @@ fn story(mut pad: PadState, keys: &[KeyState]) -> PadState {
         );
         match step {
             Step::Advance if larp_gpu::arc_bench::route_time().is_none() => {
-                state.release = Some(now + Duration::from_millis(150));
+                state.release = Some((
+                    now + Duration::from_millis(150),
+                    PadState {
+                        buttons: super::A,
+                        ..Default::default()
+                    },
+                ));
+            }
+            Step::Pulse(value, ms) if state.guided => {
+                state.release = Some((now + Duration::from_millis(ms.into()), value))
             }
             Step::Walk if state.release.is_none() => larp_gpu::arc_bench::toggle(true, false),
             _ => {}
         }
     }
-    if state.release.is_some_and(|end| now < end) {
-        pad.buttons |= super::A;
-    } else {
-        state.release = None;
+    if let Some((_, pulse)) = state.release {
+        if state.guided {
+            return pulse;
+        }
+        pad.buttons |= pulse.buttons;
     }
     pad
 }
@@ -174,6 +286,8 @@ mod tests {
             next: 1,
             poll: now,
             release: None,
+            guided: false,
+            suspended: false,
         };
         assert_eq!(s.take(now), None);
         for (n, cmd, expected) in [
@@ -191,7 +305,51 @@ mod tests {
         }
         s.next = 25;
         assert_eq!(s.take(now + Duration::from_secs(30)), None);
+        s.guided = true;
+        let path = dir.join(format!("story-{pid}-25.step"));
+        std::fs::write(&path, "forward").unwrap();
+        assert_eq!(s.take(now + Duration::from_secs(31)), pulse("forward"));
+        assert_eq!(s.take(now + Duration::from_secs(32)), None);
+        std::fs::remove_file(path).unwrap();
+        s.suspended = true;
+        assert_eq!(s.take(now + Duration::from_secs(33)), None);
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn guided_steps_are_short_explicit_and_bounded() {
+        for action in [
+            "forward",
+            "jog",
+            "left",
+            "right",
+            "backward",
+            "look-left",
+            "look-right",
+            "look-up",
+            "look-down",
+            "vehicle",
+            "drive",
+            "steer-left",
+            "steer-right",
+            "brake",
+            "pause",
+            "back",
+            "up",
+            "down",
+        ] {
+            let Some(Step::Pulse(p, ms)) = pulse(action) else {
+                panic!("missing {action}")
+            };
+            assert!(ms > 0 && ms <= 1800);
+            assert!(p.left_x.hypot(p.left_y) <= 1.0 && p.right_x.hypot(p.right_y) <= 1.0);
+            assert!(
+                (0.0..=1.0).contains(&p.right_trigger) && (0.0..=1.0).contains(&p.left_trigger)
+            );
+            assert!(p.pressed());
+        }
+        assert_eq!(pulse("walk"), None);
+        assert_eq!(pulse("forward,drive"), None);
     }
 
     #[test]

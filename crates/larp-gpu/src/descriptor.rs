@@ -238,6 +238,14 @@ pub(crate) fn mirror_now(handle: u64) {
 /// `slot_freed`), told before the free because the pool gives the slot to
 /// the next view made on any thread.
 pub fn view_slot_freeing(handle: u64) {
+    // LarpCity #6652 (aptenstudio). Publish the hold before the title
+    // record is cleared. The existing slotfree clock owns its release.
+    if crate::slotfree::active()
+        && let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.hold_buffer_slot(index);
+    }
     crate::texevents::slot_freed(handle);
 }
 
@@ -273,9 +281,11 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        let buffer = host.release_buffer_slot(index);
+        if buffer || host.keeps(index) {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -1275,14 +1285,20 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// ([`Stripe`]).
 #[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    read_consistent(handle, || read_words::<N>(handle))
+}
+
+#[inline]
+fn read_consistent<const N: usize>(handle: u64, mut load: impl FnMut() -> [u32; N]) -> [u32; N] {
     use std::sync::atomic::Ordering;
     let stripe = stripe(handle);
+    let mut retries = 0u8;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before & (STRIPE_DONE - 1) == 0 {
-            let words = read_words::<N>(handle);
+            let words = load();
             // The words are read before the stripe is read again. On x86-64 TSO
             // loads are already ordered with respect to later loads, so a compiler
             // fence suffices without emitting an extra barrier; other architectures
@@ -1303,8 +1319,52 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        // skuzadev, VODKA 4d323f0. Give a descheduled writer a chance
+        // to finish. This tree has no writer wake-up for parked readers.
+        // Never park indefinitely or return a partial descriptor.
+        retries = retries.wrapping_add(1);
+        if retries.is_multiple_of(64) {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
+}
+
+#[test]
+fn arc_descriptor_retries_do_not_mix_generations() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let record = [const {AtomicU32::new(0)}; 8];
+    let handle = record.as_ptr() as u64;
+    let mut interrupted = 0;
+    let observed = read_consistent::<8>(handle, || {
+        let mut row = [0;8];
+        row[0] = record[0].load(Relaxed);
+        if interrupted < 513 {
+            let _writer = writing(handle);
+            interrupted += 1;
+            for word in &record { word.store(interrupted, Relaxed); }
+        }
+        for i in 1..8 { row[i] = record[i].load(Relaxed); }
+        row
+    });
+    assert_eq!(observed, [513;8]);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for gen_id in 514..2049 {
+                let _writer = writing(handle);
+                for word in &record { word.store(gen_id, Relaxed); }
+            }
+        });
+        for _ in 0..3 {
+            scope.spawn(|| {
+                for _ in 0..2048 {
+                    let r = read_consistent::<8>(handle, || std::array::from_fn(|i|record[i].load(Relaxed)));
+                    assert_eq!(r,[r[0];8]);
+                }
+            });
+        }
+    });
 }
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the

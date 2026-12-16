@@ -72,6 +72,7 @@
 //! is reserved by asking: a copy made and let go unused (another thread's
 //! was stored first) leaves nothing behind.
 
+use crate::feature_query::FeatureQuery as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
@@ -458,7 +459,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
     let one_heap = unsafe {
-        host.device.CheckFeatureSupport(
+        host.device.check_feature(
             D3D12_FEATURE_D3D12_OPTIONS,
             (&raw mut options).cast(),
             size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,

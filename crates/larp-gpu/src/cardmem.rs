@@ -195,6 +195,13 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+// Telemetry only. Never wait for a driver call or the renderer from the
+// host pressure watcher. Actual residency decisions still use figures().
+pub(crate) fn recent_figures() -> Option<Figures> {
+    let l = LOOK.try_lock().ok()?;
+    l.at.filter(|at| at.elapsed() <= HELD).and(l.figures)
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is

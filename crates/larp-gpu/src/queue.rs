@@ -44,7 +44,7 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 enum Held {
     /// The queue waits for the fence to reach the value.
-    Wait(crate::fence::FenceRef, u64),
+    Wait(crate::fence::QueueWait),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -64,6 +64,16 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 /// Lock-free mirror of `WAITING.len()` so `release_held()` skips the mutex
 /// completely when no queue is waiting.
 static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// A standalone fence wait also has to publish the fast-path count.
+// Otherwise release_held can skip it until an unrelated memory wait.
+fn record_waiting_queue(this: This) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
+    }
+}
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -313,11 +323,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-            WAITING_LEN.store(waiting.len(), Ordering::Release);
-        }
+        record_waiting_queue(this);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -384,11 +390,7 @@ impl Ahead {
             }
         }
         if pushed {
-            let mut waiting = lock(&WAITING);
-            if !waiting.contains(&(this as usize)) {
-                waiting.push(this as usize);
-                WAITING_LEN.store(waiting.len(), Ordering::Release);
-            }
+            record_waiting_queue(this);
         }
         release_held(false, Releaser::Queue);
     }
@@ -499,8 +501,7 @@ fn drain_held(all: bool) {
             loop {
                 let met = match held.front() {
                     None => break,
-                    Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
+                    Some(Held::Wait(wait)) if !all && !wait.met() =>
                     {
                         break;
                     }
@@ -604,7 +605,7 @@ fn drain_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.addr(), value) {
+                        if !crate::host::late_signal(fence.as_this(), value) {
                             crate::fence::set(fence.as_this(), value);
                         }
                     }
@@ -644,8 +645,8 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.front() {
             None => "nothing".to_string(),
-            Some(Held::Wait(fence, value)) => {
-                format!("a wait for the fence {:#x} to reach {value} (now {})", fence.addr(), crate::fence::value(fence.as_this()))
+            Some(Held::Wait(wait)) => {
+                format!("a wait for the fence {:#x} to reach {} (now {})", wait.fence.addr(), wait.target, crate::fence::value(wait.fence.as_this()))
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
@@ -911,7 +912,7 @@ fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal(fence, value) {
         return S_OK;
     }
     let _ = this;
@@ -941,7 +942,18 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
 
 fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
-        let now = crate::fence::value(fence);
+        // The queue owns a pending wait. Hold the queue before the fence
+        // lock, and only drain after both have been released.
+        let (now, behind) = {
+            let mut held = lock(&queue(this).held);
+            let now = crate::fence::value(fence);
+            let queued = !held.is_empty();
+            if (queued || now < value)
+                && let Some(wait) = crate::fence::QueueWait::register(fence, value, queued) {
+                held.push_back(Held::Wait(wait));
+            }
+            (now, !held.is_empty())
+        };
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -951,14 +963,6 @@ fn wait_now(this: This, fence: This, value: u64) {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        let behind = {
-            let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
-            }
-            behind
-        };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -971,18 +975,49 @@ fn wait_now(this: This, fence: This, value: u64) {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            record_waiting_queue(this);
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }
     }
     let _ = (this, value);
 }
+#[test]
+#[ignore = "isolated host queue without an active relay"]
+fn arc_rewind_drains_only_waits_satisfied_after_registration() {
+    let null = std::ptr::null();
+    let mut q: This = null;
+    let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+    assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+    let make = |n| {
+        let mut p = null;
+        assert_eq!(crate::fence::create(null,n,0,&crate::fence::FENCE_IIDS[0],&mut p),S_OK);
+        crate::fence::FenceRef::adopt_test_reference(p)
+    };
+    let a = make(0);
+    let b = make(5);
+    let done = make(0);
+    wait_now(q, a.as_this(), 3);
+    assert_eq!(WAITING_LEN.load(Ordering::Acquire), 1);
+    wait_now(q, b.as_this(), 5);
+    assert_eq!(signal_now(q, done.as_this(), 7), S_OK);
+    crate::fence::set(b.as_this(), 1);
+    crate::fence::set(a.as_this(), 3);
+    crate::fence::set(a.as_this(), 1);
+    drop(a);
+    release_held(false, Releaser::Fence);
+    assert_eq!(lock(&queue(q).held).len(), 2);
+    assert_eq!(crate::fence::value(done.as_this()), 0);
+    crate::fence::set(b.as_this(), 6);
+    crate::fence::set(b.as_this(), 0);
+    drop(b);
+    release_held(false, Releaser::Fence);
+    assert!(lock(&queue(q).held).is_empty());
+    assert_eq!(WAITING_LEN.load(Ordering::Acquire), 0);
+    assert_eq!(crate::fence::value(done.as_this()), 7);
+    assert_eq!(release(q), 0);
+}
+
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
     if out.is_null() {

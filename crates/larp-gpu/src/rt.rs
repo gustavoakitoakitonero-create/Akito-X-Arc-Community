@@ -95,6 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+use crate::feature_query::FeatureQuery as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -252,7 +253,7 @@ fn make_ready() -> Option<Ready> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
-        host.device.CheckFeatureSupport(
+        host.device.check_feature(
             D3D12_FEATURE_D3D12_OPTIONS5,
             (&raw mut options).cast(),
             size_of_val(&options) as u32,
@@ -566,13 +567,21 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-    let structure = buffer(
+    // B580, including RT-off queries. Adapted from gamingwithhomie, LarpCity
+    // 5ff085ab and MaxiMaster3557's CNF 1474ba18 (GPL-3.0-or-later).
+    let arc = host.is_arc_b580();
+    let allocate = |size, state, label| {
+        if arc { committed_buffer(host, size, state, label) } else { buffer(size, state, label) }
+    };
+    let structure = allocate(
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
     )?;
-    let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    // A committed scratch buffer promotes from COMMON to UAV on first use.
+    // The result above must instead start and stay in the acceleration structure state.
+    let scratch_state = if arc { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+    let scratch = allocate(info.ScratchDataSizeInBytes.max(256), scratch_state, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
@@ -585,6 +594,13 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
+        if arc {
+            // Order the build before the first traversal, without stalling unrelated UAVs.
+            list.list.ResourceBarrier(&[resource_uav_barrier(&structure)]);
+        }
+    }
+    if arc {
+        list.keep(&structure);
     }
     list.note_gpu_work();
     list.keep(&scratch);
@@ -613,6 +629,16 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
+    committed_buffer(host, size, state, what)
+}
+
+#[track_caller]
+fn committed_buffer(
+    host: &crate::host::Host,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    what: &'static str,
+) -> Option<ID3D12Resource> {
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
@@ -1763,22 +1789,23 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
     let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
     let mut b = blocks();
     let (&base, block) = b.by_gpu.range_mut(..=dest).next_back()?;
-    if dest >= base + block.len {
+    let offset = dest.checked_sub(base)?;
+    if offset >= block.len {
         return None;
     }
     let range = if in_arena {
         block.arena = true;
-        handed
+        handed.min(block.len - offset)
     } else if dest == base {
         block.len
     } else {
         0
     };
-    Some((block.resource.clone(), range, block.sparse.clone().map(|s| (s, dest - base))))
+    Some((block.resource.clone(), range, block.sparse.clone().map(|s| (s, offset))))
 }
 
 enum Placement {
-    Block(ID3D12Resource, Option<Arc<Span>>),
+    Block(ID3D12Resource, u64, Option<Arc<Span>>),
     Slab,
 }
 
@@ -1826,9 +1853,9 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some(Placement::Block(block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some(Placement::Block(block, Some(Arc::new(span)))),
+        Some((block, room, None)) => Some(Placement::Block(block, room, None)),
+        Some((block, room, Some((sparse, at)))) => match sparse.span(at, need) {
+            Some(span) => Some(Placement::Block(block, room, Some(Arc::new(span)))),
             None => refuse(None),
         },
     }
@@ -2224,9 +2251,9 @@ struct Job {
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
-    /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
-    /// (a prebuilt structure, in a [`Slab`]).
-    block: Option<ID3D12Resource>,
+    /// Capture the title suballocation at placement. A backing resource can
+    /// contain many adjacent structures. Slab placements use their own lease.
+    block: Option<(ID3D12Resource, u64)>,
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
@@ -2289,8 +2316,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
-            if let Placement::Block(block, span) = placement {
-                job.block = Some(block);
+            if let Placement::Block(block, room, span) = placement {
+                job.block = Some((block, room));
                 job.span = span.map(|s| (s, need));
             }
             job.scratch = Some(scratch);
@@ -2517,7 +2544,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     let (resource, gpu, span, lease) = match placement {
-        Placement::Block(block, span) => (block, dest, span, None),
+        Placement::Block(block, _, span) => (block, dest, span, None),
         Placement::Slab => {
             let Some(lease) = Lease::take(size).map(Arc::new) else {
                 map().as_mut().and_then(|m| gone(m, dest));
@@ -3631,7 +3658,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // enough (the console's rehydrate is in place too, at the same address), else into
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
-                Some(block) => Some((block.clone(), job.dest, None)),
+                Some((block, _)) => Some((block.clone(), job.dest, None)),
                 None => match mapped.filter(|s| {
                     s.0 == job.top && s.5.as_ref().is_some_and(|l| updating || l.len >= info.ResultDataMaxSizeInBytes)
                 }) {
@@ -3649,22 +3676,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
-            if updating && !m.get(&job.dest).is_some_and(|s| s.gpu == gpu && s.top == job.top && s.updatable) {
+            if updating && !m.get(&job.dest).is_some_and(|s| {
+                s.gpu == gpu && s.resource == resource
+                    && update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, flags, geom_sig)
+            }) {
                 gone(m, job.dest);
                 continue;
             }
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
-                let full = info.ResultDataMaxSizeInBytes;
-                let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
-                    C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
-                    continue;
+            // A compacted update can turn into a larger full build here.
+            // Keep the independently allocated slab path separate from title VAs.
+            let size = if updating { m[&job.dest].size } else { info.ResultDataMaxSizeInBytes };
+            let room = build_room(job.block.as_ref().map(|b| b.1), job.span.as_ref().map(|s| s.1),
+                lease.as_ref().map(|l| l.len));
+            if !build_fits(gpu, size, room) {
+                if C[C_LARGER].fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(top=job.top, update, updating, size, ?room,
+                        "DXR destination cannot contain final build; no out-of-range command recorded");
                 }
+                gone(m, job.dest);
+                continue;
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
             let scratch = match &job.scratch {
@@ -3686,12 +3716,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_len += need.max(1).next_multiple_of(256);
                     Err(at)
                 }
-            };
-            // Record the structure's size independently of its reusable backing capacity.
-            let size = if updating {
-                m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size)
-            } else {
-                info.ResultDataMaxSizeInBytes
             };
             build_memory.push((scratch, need, size));
             l.keep(&resource);
@@ -5885,6 +5909,39 @@ fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, ge
     // Preserve compatibility with the in-place ALLOW_COMPACTION strip below (`flags &= !ALLOW_COMPACTION`).
     let mask = !(0x20 | ALLOW_COMPACTION);
     existing.0 == top && existing.1 && (existing.2 & mask) == (flags & mask) && existing.3 == geom_sig
+}
+
+// Independent implementation of the missing non-sparse case from LarpCity
+// PR 6369. In Arc a relocated BLAS is bounded by its own lease instead.
+fn build_room(block: Option<u64>, span: Option<u64>, lease: Option<u64>) -> Option<u64> {
+    match (block, span, lease) {
+        (Some(bytes), sparse, None) => Some(bytes.min(sparse.unwrap_or(bytes))),
+        (None, None, Some(bytes)) => Some(bytes),
+        _ => None,
+    }
+}
+
+fn build_fits(gpu: u64, bytes: u64, room: Option<u64>) -> bool {
+    gpu != 0 && bytes != 0 && room.is_some_and(|len| bytes <= len) && gpu.checked_add(bytes).is_some()
+}
+
+#[test]
+fn arc_dxr_fallback_obeys_the_placed_range_even_without_a_sparse_span() {
+    let standing = (false, true, 0x05, 77);
+    let write = |sig| if update_compatible(standing, false, 0x25, sig) { 4096 } else { 8192 };
+    let at = 0x3000;
+    let block = build_room(Some(4096), None, None);
+    assert!(build_fits(at, write(77), block));
+    assert!(!build_fits(at, write(78), block));
+    assert!(build_fits(at, write(78), build_room(Some(8192), None, None)));
+    assert!(!build_fits(at, write(78), build_room(Some(8192), Some(4096), None)));
+    assert!(!build_fits(at, write(78), build_room(Some(4096), Some(8192), None)));
+    assert!(build_fits(at, write(78), build_room(None, None, Some(8192))));
+    assert!(!build_fits(at, write(78), build_room(None, None, Some(8191))));
+    assert!(!build_fits(at, 1, build_room(None, None, None)));
+    assert!(!build_fits(at, 1, build_room(Some(64), None, Some(64))));
+    assert!(!build_fits(u64::MAX - 255, 256, block));
+    assert!(!build_fits(at, 0, block));
 }
 
 /// Stable signature of an RT structure's geometry/instance layout for validating in-place

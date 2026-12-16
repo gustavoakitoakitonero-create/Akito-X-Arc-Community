@@ -62,6 +62,7 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
+    pub(crate) arc_role: Option<&'static str>,
     container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
@@ -71,6 +72,13 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+}
+
+impl Shader {
+    /// Metadata only. Absence is expected for stripped containers.
+    pub(crate) fn arc_point_name(&self) -> Option<&str> {
+        crate::cullfirst::program_name(&self.container)
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -165,9 +173,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                arc_role: arc_trace::classify_once(&hash, bytes),
+                hash,
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 container: bytes.to_vec(),
                 builder_spilled: OnceLock::new(),
@@ -606,6 +616,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
+        arc_role: None,
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
         translated,
@@ -1156,7 +1167,19 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) mod arc_trace;
+
+pub(crate) fn writer_bytes() -> Option<u64> {
+    blobs::writer_bytes()
+}
+
+pub(crate) fn cache_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed))
+}
 mod created;
+pub mod prepare;
+mod exit_save;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
@@ -1207,11 +1230,11 @@ pub fn wait_until_all_made() {
 }
 
 /// How many of `max` threads compiling host pipelines may compile at once
-/// with the host's commit headroom now (`make::effective_compile_slots`):
+/// with the current physical and commit headroom (`make::effective_compile_slots`):
 /// for an offline warm of the cache, by the same line a run's bulk
 /// compile is throttled at.
 pub fn compile_slots(max: usize) -> usize {
-    make::effective_compile_slots(max, crate::host::available_commit_headroom())
+    make::effective_compile_slots(max, avail_memory_headroom().map(crate::pressure::spare))
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
@@ -1223,8 +1246,7 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
-    blobs::end();
-    blobs::save_created();
+    exit_save::finish();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
@@ -1312,7 +1334,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, arc_role: None, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

@@ -23,6 +23,7 @@
 #include "D3D12MemAlloc.h"
 
 #include <combaseapi.h>
+#include <atomic>
 #include <mutex>
 #include <algorithm>
 #include <utility>
@@ -215,6 +216,15 @@ especially to test compatibility with D3D12_RESOURCE_HEAP_TIER_1 on modern GPUs.
 
 
 #define D3D12MA_IID_PPV_ARGS(ppType)   __uuidof(**(ppType)), reinterpret_cast<void**>(ppType)
+
+// Akito X Arc, 2026-12-14. Inspired by LarpCity #4256 (Bruno Magalhaes)
+// and the Intel gate in 7095f928 (RussianSanta12). This local policy only
+// swaps two *empty* equal-size blocks. It never adds a second spare.
+static std::atomic<bool> arcFreshSpare{false};
+extern "C" void arc_d3d12ma_fresh_spare(int enabled)
+{
+    arcFreshSpare.store(enabled != 0, std::memory_order_relaxed);
+}
 
 namespace D3D12MA
 {
@@ -8722,7 +8732,23 @@ void BlockVector::Free(Allocation* hAllocation)
                 blockCount > m_MinBlockCount)
             {
                 pBlockToDelete = pBlock;
-                Remove(pBlock);
+                // Same policy under budget pressure or without a spare.
+                // Recheck under m_Mutex; m_HasEmptyBlock alone is not proof.
+                if (m_ExplicitBlockSize && m_HasEmptyBlock && !budgetExceeded &&
+                    arcFreshSpare.load(std::memory_order_relaxed))
+                {
+                    for (size_t i = blockCount; i > 0; --i)
+                    {
+                        NormalBlock* old = m_Blocks[i - 1];
+                        if (old != pBlock && old->m_pMetadata->IsEmpty() &&
+                            old->m_pMetadata->GetSize() == pBlock->m_pMetadata->GetSize())
+                        {
+                            pBlockToDelete = old;
+                            break;
+                        }
+                    }
+                }
+                Remove(pBlockToDelete);
             }
             // We now have first empty block.
             else

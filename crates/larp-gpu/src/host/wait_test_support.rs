@@ -21,12 +21,23 @@ fn arc_warp_removed_fence_sentinel() {
         assert_eq!(landable(&pending, sample()), Some(0));
         graphics.Signal(5).unwrap();
         assert_eq!(landable(&pending, sample()), Some(2));
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        assert_eq!(require_progress(&graphics, 5, "WARP normal completion"), 5);
+        assert_eq!(checked_progress(compute.GetCompletedValue(), 3), FenceProgress::Pending(2));
+        let event = CreateEventW(None, false, false, None).unwrap();
+        let _owner = OwnedHandle::from_raw_handle(event.0);
+        compute.SetEventOnCompletion(3, event).unwrap();
+        assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
         device.RemoveDevice();
         assert!(device.GetDeviceRemovedReason().is_err());
+        assert_eq!(WaitForSingleObject(event, 2000), WAIT_OBJECT_0);
+        assert_eq!(checked_progress(compute.GetCompletedValue(), 3), FenceProgress::Removed);
         let done = sample();
         assert_eq!(done, [u64::MAX; 2]);
         assert_eq!(landable(&pending, done), None);
-        println!("isolated WARP removed, fences={done:?}, no prefix retired");
+        println!("isolated WARP removed, event woke without signal 3, fences={done:?}, no prefix retired");
     }
 }
 
@@ -118,6 +129,85 @@ impl QueueGate {
     pub(crate) fn is_closed(&self) -> bool {
         unsafe { self.0.GetCompletedValue() == 0 }
     }
+}
+
+#[test]
+#[ignore = "isolated Arc B580, debug layer and async compute"]
+fn arc_copy_sparse_roundtrip() {
+    use crate::{queues::{GRAPHICS, COMPUTE}, sparse::{self, Class, Sparse}};
+    let h = host().unwrap();
+    assert!(h.is_arc_b580());
+    h.device.cast::<ID3D12InfoQueue>().expect("debug layer");
+    assert_eq!(h.log_messages(), None);
+    let tile = 65536;
+    let reserved = Sparse::new(2 * tile, tile, D3D12_RESOURCE_STATE_COMMON, Class::Geometry).unwrap();
+    let timeout = Duration::from_secs(5);
+    let a = reserved.span(0, tile).unwrap();
+    sparse::send(h);
+    h.copies_behind_tiles();
+    let (upload, ptr) = h.upload_buffer(Pool::Geometry, tile).unwrap();
+    let out = h.read_back_buffer(Pool::Geometry, tile).unwrap();
+    let expected: Vec<u8> = (0..tile).map(|i| (i ^ (i >> 8)) as u8).collect();
+    // SAFETY: mapped upload and readback have a full tile each. This is
+    // the sole submitter in an isolated test process. Keep all owners alive.
+    unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), ptr, expected.len()) };
+    h.copy_send(1, &[CopyUp { class: CopyClass::Pieces, from: &upload, to: reserved.resource(),
+                              at: 0, offset: 0, len: tile }]);
+    let upload_error = h.log_messages();
+    let delayed = std::env::var_os("ARC_TEST_DELAY_COPY").is_some().then(|| {
+        let fence: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe { h.copy_queue.Wait(&fence, 1) }.unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            unsafe { fence.Signal(1) }.unwrap();
+        })
+    });
+    let b = reserved.span(tile, tile).unwrap();
+    sparse::send(h);
+    if let Some(worker) = delayed { worker.join().unwrap(); }
+    let first = h.copy_sent.load(Ordering::Acquire);
+    let remap_error = h.log_messages();
+    assert_ne!(first, 0);
+    assert_eq!(h.copy_waited.lock().unwrap()[GRAPHICS], first);
+    h.behind_copies(COMPUTE);
+    assert_eq!(*h.copy_waited.lock().unwrap(), [first, first]);
+    h.copies_behind_tiles();
+    assert_eq!(h.tiles_waited.load(Ordering::Relaxed), 2);
+    h.copy_send(1, &[CopyUp { class: CopyClass::Pieces, from: reserved.resource(), to: &out,
+                              at: 0, offset: 0, len: tile }]);
+    h.signal_copies();
+    let last = h.copy_sent.load(Ordering::Acquire);
+    assert_eq!(last, first + 1);
+    // SAFETY: all fences are live on this test device.
+    unsafe {
+        let start = std::time::Instant::now();
+        while h.copy_fence.GetCompletedValue() < last {
+            assert!(start.elapsed() < timeout, "COPY completion timeout");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(h.copy_fence.GetCompletedValue(), last);
+        h.device.GetDeviceRemovedReason().unwrap();
+        let mut read = std::ptr::null_mut();
+        out.Map(0, None, Some(&mut read)).unwrap();
+        let matches = std::slice::from_raw_parts(read.cast::<u8>(), expected.len()) == expected;
+        out.Unmap(0, Some(&D3D12_RANGE::default()));
+        assert!(matches);
+    }
+    let transfer_error = h.log_messages();
+    drop((a, b, reserved));
+    // Use a real submission to retire unmapped heaps after the DIRECT fence.
+    // A bare sparse::send here would release them before the unmap runs.
+    let close = h.new_list().unwrap();
+    close.note_gpu_work();
+    close.close();
+    h.execute(&[&close]);
+    assert!(finished() >= 1);
+    assert_eq!(upload_error, None, "upload");
+    assert_eq!(remap_error, None, "remap");
+    assert_eq!(transfer_error, None, "readback");
+    assert_eq!(h.copy_waited.lock().unwrap()[GRAPHICS], last);
+    assert_eq!(h.log_messages(), None);
+    println!("B580 COPY {first} -> DIRECT tiles -> COPY {last}, COMPUTE waited {first}, {tile} bytes match");
 }
 
 impl Drop for QueueGate {

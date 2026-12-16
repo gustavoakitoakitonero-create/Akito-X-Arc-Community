@@ -318,7 +318,13 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let active = taken();
+    let scale = f64::from(f32::from_bits(active as u32));
+    if exact_native_qa(width, height, scale, upscaler_of(active), crate::console::current(),
+        std::env::var("LARP_ARC_NATIVE_AA").as_deref().unwrap_or_default()) {
+        RENDER_RATIO.store(1.0f32.to_bits(), Relaxed);
+        return (width,height);
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -328,6 +334,39 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         RENDER_RATIO.store((render_width as f32 / width as f32).to_bits(), Relaxed);
     }
     (render_width, side(height))
+}
+
+// QA only. The Series S guard in asked_scale remains authoritative.
+fn exact_native_qa(w:i32,h:i32,scale:f64,backend:u32,console:crate::console::Console,wanted:&str)->bool {
+    (w,h)==(1920,1080) && scale==1.0 && console==crate::console::Console::SeriesX
+        && matches!((backend,wanted),(XESS,"xess")|(FSR,"fsr"))
+}
+
+pub(crate) fn record_aa(backend:&str, preset:i32, render:[u32;2], output:[u32;2]){
+    static WANTED: OnceLock<String> = OnceLock::new();
+    let wanted=WANTED.get_or_init(||std::env::var("LARP_ARC_NATIVE_AA").unwrap_or_default());
+    if wanted.is_empty(){return;}
+    static COUNT: AtomicU64=AtomicU64::new(0);
+    static BAD: AtomicU64=AtomicU64::new(0);
+    let count=COUNT.fetch_add(1,Relaxed)+1;
+    let valid=backend==wanted && render==[1920,1080] && output==render && (backend=="fsr" || preset==106);
+    let invalid=if valid {BAD.load(Relaxed)}else{BAD.fetch_add(1,Relaxed)+1};
+    if count==1 || count%300==0 || (!valid && invalid==1) {
+        tracing::info!(backend,preset,?render,?output,count,invalid,frame=crate::frame::current(),"Arc successful AA dispatch");
+    }
+}
+
+#[test]
+fn native_qa_is_exact_and_profile_specific(){
+    use crate::console::Console::{SeriesS,SeriesX};
+    for (backend,label) in [(XESS,"xess"),(FSR,"fsr")]{
+        assert!(exact_native_qa(1920,1080,1.0,backend,SeriesX,label));
+        assert!(!exact_native_qa(1920,1080,1.0,backend,SeriesS,label));
+        assert!(!exact_native_qa(1920,1080,0.999,backend,SeriesX,label));
+        assert!(!exact_native_qa(1920,1080,1.0,backend,SeriesX,""));
+        assert!(!exact_native_qa(1920,1080,1.0,DLSS,SeriesX,label));
+        assert!(!exact_native_qa(1920,1072,1.0,backend,SeriesX,label));
+    }
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1475,7 +1514,7 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     if resource.is_null() {
         return None;
     }
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source.get()));
     #[cfg(feature = "diagnostics")]
     if !aliased
         && let Some(t) = crate::resource::host_resource(resource)

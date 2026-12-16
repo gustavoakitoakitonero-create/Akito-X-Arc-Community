@@ -51,16 +51,16 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::GraphicsState;
 
-const FILE: &str = "created-pipelines.bin";
+pub(super) const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
-const SHADERS_FILE: &str = "created-shaders.bin";
+pub(super) const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
-const QUADS_FILE: &str = "quad-pipelines.txt";
+pub(super) const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the pipelines actually drawn in earlier runs, a line each, so
 /// the next launch preloads them into RAM during startup (`make::listed`).
-const DRAWN_FILE: &str = "drawn-pipelines.txt";
+pub(super) const DRAWN_FILE: &str = "drawn-pipelines.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -323,9 +323,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let count = new.len();
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
-        let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
-            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
+        let written = append_keys(&dir.join(QUADS_FILE), &new_quads);
         match written {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
@@ -335,9 +333,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new_drawn.is_empty() {
-        let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(DRAWN_FILE)).and_then(|mut file| {
-            file.write_all(new_drawn.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
+        let written = append_keys(&dir.join(DRAWN_FILE), &new_drawn);
         match written {
             Ok(()) => disk.drawn.extend(new_drawn),
             Err(e) => {
@@ -352,7 +348,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
 /// The stored containers of a file's bytes by their hash as logged, and
 /// the length up to the last whole one. Parallelizes blake3 hashing across
 /// up to 8 threads for large shader stores (`larpcity/larp#4038`).
-fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
+pub(super) fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
     if !bytes.starts_with(SHADERS_TAG) {
         return (HashMap::new(), 0);
     }
@@ -412,18 +408,47 @@ pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
-    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    read_keys(&dir.join(QUADS_FILE))
 }
 
 /// The keys of the graphics pipelines actually drawn in earlier runs.
 pub(crate) fn drawn() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let listed = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap_or_default();
-    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    read_keys(&dir.join(DRAWN_FILE))
+}
+
+// A torn final line must never swallow the next valid key. The creation-save
+// lock serializes this check and append. Leave older bytes intact for recovery.
+fn append_keys(path: &std::path::Path, keys: &[String]) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let mut batch = String::new();
+    if file.metadata()?.len() != 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            batch.push('\n');
+        }
+    }
+    for key in keys {
+        batch.push_str(key);
+        batch.push('\n');
+    }
+    file.write_all(batch.as_bytes())
+}
+
+pub(super) fn read_keys(path: &std::path::Path) -> HashSet<String> {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    bytes.split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|key| key.len() == 32 && key.iter().all(u8::is_ascii_hexdigit))
+        .filter_map(|key| std::str::from_utf8(key).ok().map(str::to_ascii_lowercase))
+        .collect()
 }
 
 /// One creation read back from the file.
+#[derive(Clone)]
 pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
     pub(crate) shaders: Vec<(&'static str, String)>,
@@ -545,7 +570,7 @@ fn listed(body: &[u8]) -> Option<Listed> {
 
 /// The records of a file's bytes, and the length up to the last whole one
 /// (0 for a file of another tag, or none).
-fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
+pub(super) fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     let mut records = Vec::new();
     if !bytes.starts_with(TAG) {
         return (records, 0);
@@ -634,6 +659,222 @@ fn arc_cache_digests(root: &std::path::Path, stages: &[larp_shader::HwStage]) ->
     (stored, translations)
 }
 
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "read-only Arc QA pipeline records"]
+fn arc_depth_stall_keys() {
+    let root = std::path::PathBuf::from(std::env::var_os("ARC_CACHE_ROOT").unwrap()).join("pipelines");
+    let bytes = std::fs::read(root.join(FILE)).unwrap();
+    let (records, whole) = parse(&bytes);
+    assert_eq!(whole, bytes.len() as u64);
+    let drawn = std::fs::read_to_string(root.join(DRAWN_FILE)).unwrap();
+    let quads = std::fs::read_to_string(root.join(QUADS_FILE)).unwrap();
+    let mut keys = HashSet::new();
+    for record in &records {
+        let matches = |stage, id: &str| record.shaders.iter().any(|(s, hash)| *s == stage && hash == id);
+        if matches("mesh", "65be1e492a16418e") && matches("pixel", "6c9c13784fb8e4b6") {
+            let key = record.key();
+            println!("depth pair key={key} drawn={} quad={} stages={}", drawn.lines().any(|l| l == key),
+                quads.lines().any(|l| l == key), record.shaders.len());
+            keys.insert(key);
+        }
+    }
+    println!("records={} pair_keys={}", records.len(), keys.len());
+}
+
+// Anonymous SSA reachability for translated mesh programs, restricted to DXC's
+// textual dump of our single-entry DXIL. No raw IR, arguments or buffer data.
+#[cfg(all(test, windows))]
+mod arc_mesh_ssa {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    // Follow the entry's OUTPUT metadata, not the input signature, register
+    // number or ordering of rows in the signature printed by DXC.
+    fn position_id(ir: &str) -> Option<u32> {
+        let nodes: HashMap<_, _> = ir.lines().filter_map(|line| {
+            let (key, node) = line.trim().split_once(" = !{")?;
+            Some((key, node.strip_suffix('}')?))
+        }).collect();
+        let entry = nodes.get("!dx.entryPoints")?.trim();
+        let signatures = nodes.get(entry)?.split(',').nth(2)?.trim();
+        let outputs = nodes.get(signatures)?.split(',').nth(1)?.trim();
+        let mut position = None;
+        for key in nodes.get(outputs)?.split(',') {
+            let mut fields = nodes.get(key.trim())?.split(',').map(str::trim);
+            let id = fields.next()?.strip_prefix("i32 ")?.parse::<u32>().ok()?;
+            if fields.next()?.eq_ignore_ascii_case("!\"SV_Position\"") {
+                if position.is_some() { return None; }
+                position = Some(id);
+            }
+        }
+        position
+    }
+
+    // Site numbers are ordinal within this translated shader. Both counts and
+    // positions can depend on lane values that algebraically cancel. This
+    // data-flow slice does not prove convergence, uniformity, influence through
+    // branch conditions or dependencies through memory. A phi includes all
+    // incoming values, independently of which predecessor actually ran.
+    #[derive(Debug, Default)]
+    struct Slice {
+        operands: usize,
+        first_sites: BTreeSet<usize>,
+        lane_before_first: bool,
+        lane_without_first: bool,
+        group: bool,
+        load: bool,
+        merge: bool,
+        other_wave: bool,
+        unresolved: bool,
+    }
+
+    fn trace<'a>(
+        args: &[&'a str],
+        defs: &HashMap<&'a str, &'a str>,
+        sites: &HashMap<&'a str, usize>,
+    ) -> Slice {
+        let mut out = Slice { operands: args.len(), ..Default::default() };
+        let mut work: Vec<_> = args.iter().map(|&a| (a, false)).collect();
+        let mut seen = HashSet::new();
+        while let Some((expr, upstream)) = work.pop() {
+            // LLVM predecessor labels in phi nodes are not value operands.
+            for part in expr.split('[') {
+                let values = if expr.starts_with("phi ") {
+                    part.split(',').next().unwrap_or_default()
+                } else {
+                    part
+                };
+                for token in values.split(|c: char| !(c.is_ascii_alphanumeric() || "._%-".contains(c))) {
+                    if matches!(token, "undef" | "poison") { out.unresolved = true; }
+                    if !token.starts_with('%') || token.starts_with("%dx.") || !seen.insert((token, upstream)) {
+                        continue;
+                    }
+                    let Some(&rhs) = defs.get(token) else {
+                        out.unresolved = true;
+                        continue;
+                    };
+                    let code = rhs.split(';').next().unwrap_or_default().trim();
+                    let op = code.split_once("@dx.op.").map(|(_, s)| s.split('(').next().unwrap_or_default())
+                        .unwrap_or_else(|| code.split_whitespace().next().unwrap_or_default());
+                    let first = sites.get(token).copied();
+                    if let Some(site) = first {
+                        out.first_sites.insert(site);
+                    } else if op.starts_with("flattenedThreadIdInGroup.") || op.starts_with("threadId")
+                        || op.starts_with("waveGetLaneIndex")
+                    {
+                        if upstream { out.lane_before_first = true; } else { out.lane_without_first = true; }
+                    } else if op.starts_with("groupId.") {
+                        out.group = true;
+                    } else if op.starts_with("wave") || op.starts_with("quad") {
+                        out.other_wave = true;
+                    }
+                    out.load |= op == "load" || op.contains("Load");
+                    out.merge |= matches!(op, "phi" | "select");
+                    work.push((code, upstream || first.is_some()));
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn report<'a>(id: &str, ir: &'a str, defs: &HashMap<&'a str, &'a str>) {
+        let position = position_id(ir);
+        let mut sites = HashMap::new();
+        let mut vertices = vec![];
+        let mut primitives = vec![];
+        let mut indices = vec![];
+        let mut xyz = vec![];
+        let mut w = vec![];
+        let mut unsupported = 0;
+        for line in ir.lines() {
+            let code = line.split(';').next().unwrap_or_default().trim();
+            if !code.contains("call ") { continue; }
+            let Some((_, tail)) = code.split_once("@dx.op.") else { continue };
+            let Some((op, rest)) = tail.split_once('(') else { continue };
+            if op.starts_with("waveReadLaneFirst.") {
+                if let Some((key, _)) = code.split_once(" = ") {
+                    sites.insert(key, sites.len() + 1);
+                } else {
+                    unsupported += 1;
+                }
+                continue;
+            }
+            if !matches!(op, "setMeshOutputCounts" | "emitIndices") && !op.starts_with("storeVertexOutput.") {
+                continue;
+            }
+            let Some((body, _)) = rest.split_once(')') else { unsupported += 1; continue };
+            let fields: Vec<_> = body.split(',').map(str::trim).collect();
+            match (op, fields.as_slice()) {
+                ("setMeshOutputCounts", [_, v, p]) => {
+                    vertices.push(*v);
+                    primitives.push(*p);
+                }
+                // Skip primitive/vertex addresses. The values are the actual
+                // three corners (including cull selects) or the stored scalar.
+                ("emitIndices", [_, _, a, b, c]) => indices.extend([*a, *b, *c]),
+                (name, [_, sig, _, col, value, _]) if name.starts_with("storeVertexOutput.") => {
+                    let Some(sig) = sig.strip_prefix("i32 ").and_then(|n| n.parse::<u32>().ok()) else {
+                        unsupported += 1;
+                        continue;
+                    };
+                    if Some(sig) == position {
+                        match *col {
+                            "i8 0" | "i8 1" | "i8 2" => xyz.push(*value),
+                            "i8 3" => w.push(*value),
+                            _ => unsupported += 1,
+                        }
+                    }
+                }
+                _ => unsupported += 1,
+            }
+        }
+        println!("Arc mesh SSA {id} broadcasts={} position_resolved={} unsupported={unsupported} data_flow_only=true",
+            sites.len(), position.is_some());
+        for (sink, args) in [("vertices", vertices), ("primitives", primitives),
+            ("indices", indices), ("position_xyz", xyz), ("position_w", w)]
+        {
+            // An empty sink means no operands resolved, never proof of independence.
+            let result = trace(&args, defs, &sites);
+            let resolved = result.operands != 0 && !result.unresolved;
+            println!("Arc mesh SSA {id} sink={sink} resolved={resolved} {result:?}");
+        }
+    }
+
+    #[test]
+    fn arc_mesh_ssa_distinguishes_broadcast_paths_and_phi_labels() {
+        let defs = HashMap::from([
+            ("%lane", "call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)"),
+            ("%g", "call i32 @dx.op.groupId.i32(i32 94, i32 0)"),
+            ("%first", "call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 %lane)"),
+            ("%join", "phi i32 [ %first, %left ], [ %loop, %right ]"),
+            ("%loop", "add i32 %join, %g"),
+        ]);
+        let sites = HashMap::from([("%first", 1)]);
+        let through = trace(&["i32 %join"], &defs, &sites);
+        assert!(through.lane_before_first && through.group && through.merge);
+        assert!(!through.lane_without_first && !through.unresolved);
+        let both = trace(&["i32 %lane", "i32 %first", "i32 %join"], &defs, &sites);
+        assert!(both.lane_before_first && both.lane_without_first);
+        assert_eq!(both.first_sites, BTreeSet::from([1]));
+        assert!(trace(&["i32 %missing"], &defs, &sites).unresolved);
+        assert!(!trace(&["i32 0"], &defs, &sites).lane_before_first);
+    }
+
+    #[test]
+    fn arc_mesh_ssa_resolves_position_only_from_output_metadata() {
+        let ir = r#"!dx.entryPoints = !{!1}
+!1 = !{void ()* @main, !"main", !2, null, null}
+!2 = !{!3, !4, null}
+!3 = !{!5}
+!4 = !{!6, !7}
+!5 = !{i32 0, !"SV_Position"}
+!6 = !{i32 0, !"NORMAL"}
+!7 = !{i32 1, !"SV_Position"}"#;
+        assert_eq!(position_id(ir), Some(1));
+        assert_eq!(position_id(&ir.replace("!6, !7", "!6")), None);
+    }
+}
+
 // Compile only our translator's output and inspect its static properties. A
 // matching disk cache digest cannot establish the PSO or execution order.
 #[cfg(all(test, windows))]
@@ -647,7 +888,28 @@ fn arc_mesh_pair_translation() {
     let sdk = PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap())
         .join(r"Windows Kits\10\bin\10.0.28000.0\x64");
     let mut validator = larp_shader::emit::validator::Validator::load(Some(&sdk.join("dxil.dll"))).unwrap();
-    for (id, stage) in [("9f1f95875944d82a", HwStage::Ms), ("f710ed8f1038035e", HwStage::Ps)] {
+    let mut stages = vec![("9f1f95875944d82a", HwStage::Ms), ("f710ed8f1038035e", HwStage::Ps)];
+    // ARC-UPSTREAM-01: candidate and adjacent recordings in the untruncated
+    // sentinel snapshot at frame 2748. Differentiate proximity from execution.
+    // PID 20708, independent DRED recording 424331. Compare the two
+    // mesh-only labels before/at the unresolved operation. Neither one is
+    // evidence of the faulting memory access. Never change shader code here.
+    // Optional IDs from submitted mesh bindings. Translation and validation only.
+    let mesh_ids = env::var("ARC_MESH_IDS").ok();
+    if let Some(ids) = &mesh_ids {
+        stages = ids.split(',').map(|id| {
+            assert!(id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+            (id, HwStage::Ms)
+        }).collect();
+    } else if env::var("ARC_COMPARE_20260").as_deref() == Ok("1") {
+        stages = vec![("7df93cf73545c643", HwStage::Ms), ("9b330a4c15bc3e97", HwStage::Ms)];
+    } else if env::var("ARC_COMPARE_2748").as_deref() == Ok("1") {
+        stages.extend([
+            ("6be582cb5252bc65", HwStage::Ms), ("af85533efc39d442", HwStage::Ps),
+            ("b471c603c04c8ed9", HwStage::Ms), ("d1cb6b708fcf895f", HwStage::Ps),
+        ]);
+    }
+    for (id, stage) in stages {
         let mut shader = crate::shader_cache::host_shader(&stored[id]).unwrap();
         assert_eq!(shader.stage, stage);
         let digest = blake3::hash(&shader.dxil);
@@ -715,6 +977,41 @@ fn arc_mesh_pair_translation() {
         assert_eq!(uniform + non_uniform, calls["createHandleFromHeap"]);
         assert!(!calls.is_empty());
         if stage == HwStage::Ms {
+            if mesh_ids.is_some() {
+                if crate::host::arc_args::visibility::packing_hash(id) {
+                    let packing: Vec<_> = shader.user_data.iter().filter(|u|
+                        u.root == larp_shader::RootType::Constants && u.slot == 4 && u.dword == 0
+                    ).map(|u| u.index).collect();
+                    println!("Arc packing {id} slot4_word0={packing:?}");
+                    assert_eq!(packing.len(), 1);
+                }
+                arc_mesh_ssa::report(id, &ir, &definitions);
+            }
+            // LarpCity #5449 (5a5ba445 + 4e4d2072, via f9ba1854).
+            // Negative eligibility evidence only. The emitted DXIL cannot prove all
+            // pre-lowering invariants or establish dynamic wave uniformity.
+            let threads = ir.lines().find_map(|line| {
+                let dims = line.split_once("NumThreads=(")?.1.split_once(')')?.0;
+                let mut fields = dims.split(',').map(|x| x.trim().parse::<u32>());
+                Some([fields.next()?.ok()?, fields.next()?.ok()?, fields.next()?.ok()?])
+            });
+            let returns = ir.lines().filter(|l| l.trim_start().starts_with("ret void")).count();
+            let first = calls.iter().any(|(op, _)| op.starts_with("waveReadLaneFirst"));
+            let peers = calls.keys().any(|op| {
+                (op.starts_with("wave") && !op.starts_with("waveReadLaneFirst"))
+                    || op.starts_with("quad") || op.starts_with("barrier")
+            });
+            let fixed = ir.lines().find(|l| l.contains("call void @dx.op.setMeshOutputCounts("))
+                .is_some_and(|l| {
+                    let args = l.split_once('(').unwrap().1.split(')').next().unwrap();
+                    let mut fields = args.split(',').skip(1);
+                    (0..2).all(|_| fields.next().and_then(|x| x.trim().strip_prefix("i32 "))
+                        .is_some_and(|x| x.parse::<u32>().is_ok()))
+                });
+            let size_ok = matches!(threads, Some([64 | 96 | 128, 1, 1]));
+            let reject = !size_ok || !fixed || lds != 0 || peers || returns == 0 || (first && returns > 1);
+            println!("Arc #5449 screening {id}: threads={threads:?} returns={returns} lane_first={first} \
+                other_wave_or_barrier={peers} constant_counts={fixed} reject_or_unknown={reject}");
             assert_eq!(calls.get("setMeshOutputCounts"), Some(&1));
         }
         assert!(translations.contains_key(&digest), "translation mismatch for {id}");
@@ -777,6 +1074,9 @@ fn arc_ray_query_guards() {
             let handle = rest.split([',', ')']).next().unwrap();
             match op {
                 "184" => { status.insert(code.split_whitespace().next().unwrap(), handle); }
+                "200" if larp_shader::emit::arc_ray_hit() => {
+                    assert_eq!(blocks.get(block).copied(), Some(handle), "{id} unguarded CommittedRayT");
+                }
                 "192" | "194" | "207" | "208" | "209" | "210" | "215" => {
                     assert_eq!(blocks.get(block).copied(), Some(handle), "{id} unguarded getter {op}");
                     guarded += 1;
@@ -913,5 +1213,22 @@ fn arc_create_psos(ids: &[&str]) {
             }
         }
         println!("PSO id={id} fallback=false ms={ms:.3} blake3={}", blake3::hash(&dxil));
+    }
+}
+
+#[test]
+#[ignore = "read-only QA cache for the PID 8264 stall"]
+fn arc_8264_variants() {
+    let root = std::path::PathBuf::from(std::env::var_os("ARC_CACHE_ROOT").unwrap());
+    for path in ["pipelines", "history/native", "history/legacy"] {
+        let input = std::fs::read(root.join(path).join(FILE)).unwrap();
+        let (records, whole) = parse(&input);
+        assert_eq!(whole, input.len() as u64);
+        for item in records {
+            if item.shaders.iter().any(|(_, id)| id == "eeb97066e5b76ccd")
+                && item.shaders.iter().any(|(_, id)| id == "5392b01466c6d1cf") {
+                println!("state {path} {} {} {}",item.key(),super::make::quad_key(&item.key()),item.graphics().unwrap().describe());
+            }
+        }
     }
 }

@@ -98,6 +98,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+pub(crate) mod arc_pairs;
+
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
@@ -148,7 +150,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if times() {
+    if times() || arc_pairs::enabled() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -187,6 +189,7 @@ struct Mark {
 
 #[derive(Default)]
 struct Marks {
+    arc: Option<arc_pairs::Lease>,
     stamps: Option<Stamps>,
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
@@ -219,13 +222,18 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        if !on() && self.key.load(Ordering::Relaxed) == 0 {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
+        if m.arc.is_some() {
+            let retired = std::mem::take(&mut *m);
+            drop(m);
+            arc_pairs::recycle(retired);
+        }
     }
 }
 
@@ -322,6 +330,7 @@ fn marked(
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
     if !on() {
+        arc_pairs::close(list);
         return;
     }
     close_on(&list.list, &list.zones);
@@ -657,6 +666,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     if !on() {
+        arc_pairs::landed(queue, list);
         return;
     }
     landed_on(queue, &list.zones, sent);
@@ -871,6 +881,7 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// heaviest thirty.
 pub(crate) fn report() {
     if !times() {
+        arc_pairs::report();
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;

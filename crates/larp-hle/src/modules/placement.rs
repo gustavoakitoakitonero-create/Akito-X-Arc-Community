@@ -1,3 +1,7 @@
+//! console-bg places streaming and in-world build workers on the last
+//! eligible core. console also binds title and frame threads to the rest.
+//! Adapted from ismaiiil, larp-amd #1227, 30de6183 (GPL-3.0).
+//!
 //! Which of the host's processors the title runs on.
 //!
 //! The console is uniform: eight cores of one kind with two hardware
@@ -237,6 +241,8 @@ enum Mode {
     Fast,
     Title,
     Free,
+    Console,
+    ConsoleBackground,
 }
 
 /// The mode, read when first asked ([`start`]).
@@ -246,9 +252,11 @@ fn mode() -> Mode {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
+            Ok("console") => Mode::Console,
+            Ok("console-bg") => Mode::ConsoleBackground,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title, free, console and console-bg; fast is used");
                 Mode::Fast
             }
         };
@@ -266,12 +274,36 @@ pub fn start() {
     if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
-        if background_ecores_mask().is_some() {
-            larp_gpu::on_background_thread(bind_background_ecores);
-        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+    // console-bg has no foreground binding, but still needs the bulk/interactive callback.
+    if background_ecores_mask().is_some() {
+        larp_gpu::on_background_thread(bind_background_ecores);
+    }
+}
+
+/// Each record is a physical core. SMT siblings need not be adjacent.
+fn console_masks(found: &[(u8, u64)], allowed: u64) -> Option<(u64, u64)> {
+    let fastest = found.iter().map(|c| c.0).max()?;
+    let mut all = 0u64;
+    let mut background = 0u64;
+    let mut count = 0;
+    for &(class, processors) in found {
+        let mask = processors & allowed;
+        if class != fastest || mask == 0 {
+            continue;
+        }
+        if all & mask != 0 {
+            return None;
+        }
+        if background == 0 || mask.trailing_zeros() > background.trailing_zeros() {
+            background = mask;
+        }
+        all |= mask;
+        count += 1;
+    }
+    (count >= 8).then_some((all & !background, background))
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
@@ -295,14 +327,15 @@ fn background_ecores_mask() -> Option<usize> {
         return None;
     }
     let bg = BACKGROUND_MASK.load(Relaxed);
-    if bg.count_ones() >= 4 {
+    let minimum = if matches!(mode(), Mode::Console | Mode::ConsoleBackground) { 1 } else { 4 };
+    if bg.count_ones() >= minimum {
         Some(bg as usize)
     } else {
         None
     }
 }
 
-/// Number of background E-cores available for offload (0 when disabled or non-hybrid).
+/// Logical processors available for background offload (zero when disabled).
 pub(crate) fn background_ecores_count() -> usize {
     background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
 }
@@ -327,9 +360,9 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ecores_only && !LOGGED.swap(true, Relaxed) {
         tracing::info!(
-            ecores = listed(bg_mask as u64),
+            processors = listed(bg_mask as u64),
             count = bg_mask.count_ones(),
-            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
+            "thread placement: background worker affinity applied"
         );
     }
 }
@@ -340,7 +373,10 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| match mode() {
+        Mode::Fast | Mode::Console | Mode::ConsoleBackground => chosen(),
+        Mode::Title | Mode::Free => None,
+    })
 }
 
 fn chosen() -> Option<usize> {
@@ -350,6 +386,21 @@ fn chosen() -> Option<usize> {
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
+    }
+    if matches!(mode(), Mode::Console | Mode::ConsoleBackground) {
+        if !background_ecores_enabled() {
+            tracing::info!("thread placement: console split disabled by LARP_BG_ECORES");
+            return None;
+        }
+        let Some((frame, bg)) = classed_cores().ok().and_then(|cores| console_masks(&cores, allowed as u64)) else {
+            tracing::info!("thread placement: console split needs eight available fast cores in one group");
+            return None;
+        };
+        BACKGROUND_MASK.store(bg, Relaxed);
+        let bound = mode() == Mode::Console;
+        tracing::info!(background = listed(bg), foreground = listed(if bound { frame } else { allowed as u64 }),
+            title_bound = bound, "thread placement: console split");
+        return bound.then_some(frame as usize);
     }
     let Some((better, fast)) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
@@ -745,6 +796,49 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "isolated Windows process with LARP_CORES=console-bg or console and eight cores"]
+    fn console_worker_restores_real_affinity() {
+        use super::*;
+        fn mask() -> usize {
+            let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+            let mut group = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+            assert_ne!(get(current_thread(), &mut group), 0);
+            group.mask
+        }
+        let initial = mask();
+        start();
+        let bg = background_ecores_mask().expect("eligible core");
+        let frame = bound_to();
+        assert_eq!(frame.is_some(), mode() == Mode::Console);
+        assert_eq!(mask(), initial);
+        assert_ne!(bg, 0);
+        assert_eq!(frame.unwrap_or(0) & bg, 0);
+        std::thread::spawn(move || {
+            let before = mask();
+            bind_background_ecores(true);
+            assert_eq!(mask(), bg);
+            bind_background_ecores(true);
+            bind_background_ecores(false);
+            assert_eq!(mask(), before);
+            frame_thread();
+            assert_eq!(mask(), frame.unwrap_or(before));
+            println!("initial={before:#x} background={bg:#x} restored={before:#x} frame={:#x}", mask());
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn console_split_counts_physical_cores_and_honours_restrictions() {
+        let mut cores: Vec<_> = (0..8).rev().map(|i| (1, 0x101u64 << i)).collect();
+        cores.push((0, 0xf0000));
+        assert_eq!(super::console_masks(&cores, !0), Some((0x7f7f, 0x8080)));
+        assert_eq!(super::console_masks(&cores, 0xff), Some((0x7f, 0x80)));
+        assert_eq!(super::console_masks(&cores, !0x8080), None);
+        cores.push((1, 0x80));
+        assert_eq!(super::console_masks(&cores, !0), None);
+    }
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {

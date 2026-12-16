@@ -2,7 +2,7 @@
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 if (!(Test-Path -LiteralPath './launcher/src-tauri/Cargo.lock')) {throw 'Run from the repository root'}
-$base='Akito-X-Arc-Community-01-win64'
+$base='Akito-X-Arc-Community-02-win64'
 $dir=Join-Path (Get-Location) "out/$base"
 if ((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath "$dir.zip")) {throw 'A package already exists. Preserve it and use a fresh checkout.'}
 New-Item -ItemType Directory -Path "$dir/shader-replace" | Out-Null

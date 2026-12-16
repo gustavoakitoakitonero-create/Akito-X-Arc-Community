@@ -144,16 +144,27 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
-        // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
+        // LarpCity #6591 (8cff4c4a), MaxiMaster3557 55edfe65.
+        // Keep the existing hit condition and never issue the Xe2 getter on misses.
+        let guarded = site.needs_t() && super::arc_ray_hit();
+        let read = if guarded {
+            let block = self.s.m.new_block();
+            self.s.m.terminate(done, Term::CondBr(hit, block, join));
+            block
+        } else { done };
+        let t = site.needs_t().then(|| self.s.op(read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+        self.s.m.terminate(read, Term::Br(join));
         self.cur = join;
         let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+        let mut incoming = vec![(hit, read), (fls, c)];
+        if guarded { incoming.push((fls, done)); }
+        self.s.m.set_phi(phi, incoming);
         let mut values = vec![(phi, fls)];
         if let Some(t) = t {
             let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            let mut incoming = vec![(t, read), (no_t, c)];
+            if guarded { incoming.push((no_t, done)); }
+            self.s.m.set_phi(phi_t, incoming);
             values.push((phi_t, no_t));
         }
         let out = self.end_guarded(gate, &values);
@@ -426,12 +437,14 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let guard_t = super::arc_ray_hit();
+        let outside_t = (!guard_t).then(|| self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
         // DXR RayQuery committed-status table: CommittedRayT is valid on a miss,
         // but instance, geometry, face and barycentric getters are not. A select
         // applied to the result would still execute the invalid getter.
         let triangle_gate = self.begin_guarded(Some(hit));
         let d = self.cur;
+        let t = outside_t.unwrap_or_else(|| self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
         let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
@@ -442,7 +455,12 @@ impl<'a> Lower<'a> {
         let mut triangle = vec![(front, fls), (geometry, zero)];
         triangle.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         triangle.extend(fields.iter().map(|&v| (v, zero)));
-        let guarded = self.end_guarded(triangle_gate, &triangle);
+        if guard_t { triangle.push((t, no_t)); }
+        let mut guarded = self.end_guarded(triangle_gate, &triangle);
+        let t = if guard_t {
+            triangle.pop();
+            guarded.pop().expect("guarded hit distance")
+        } else { t };
         let mut values = vec![(hit, fls), (t, no_t)];
         values.extend(guarded.into_iter().zip(triangle.into_iter().map(|(_, miss)| miss)));
         let out = self.end_guarded(gate, &values);

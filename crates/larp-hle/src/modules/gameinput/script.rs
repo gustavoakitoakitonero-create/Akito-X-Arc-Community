@@ -205,6 +205,7 @@ struct Scripted {
     started: Instant,
     gate: Option<super::arc_route::Story>,
     origin: Option<u64>,
+    focus_epoch: u64,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -226,9 +227,12 @@ impl Scripted {
         let focus = super::host::focused();
         let holding = larp_gpu::pipeline::holding_input();
         let menu = super::f10_open();
-        let blocked = busy || !focus || menu || holding;
+        let epoch = super::mnk::focus_epoch();
+        let lost_between_polls = self.origin.is_some() && epoch != self.focus_epoch;
+        let blocked = busy || !focus || menu || holding || lost_between_polls;
         if step == Some(Step::Cancel) || (self.origin.is_some() && blocked) {
             tracing::info!(busy, focus, holding, menu, "Arc script: cancelled, no replay");
+            larp_gpu::arc_bench::story_capture_cancel();
             self.gate = None;
             self.pending.clear();
             self.releases.clear();
@@ -242,7 +246,9 @@ impl Scripted {
                 tracing::warn!(busy, focus, holding, menu, "Arc script: start refused while input unavailable");
             } else {
                 let frame = larp_gpu::frame::current();
+                self.focus_epoch = epoch;
                 self.origin = Some(frame);
+                larp_gpu::arc_bench::story_capture_start();
                 self.started = now;
                 tracing::info!(frame, "Arc script: route started");
             }
@@ -410,6 +416,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 started,
                 gate,
                 origin: None,
+                focus_epoch: super::mnk::focus_epoch(),
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),

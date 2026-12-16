@@ -151,21 +151,29 @@ fn vkd3d_host() -> Option<&'static str> {
 
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
-pub(crate) fn save_created() {
+pub(crate) fn save_created() -> bool {
+    let mut ok = true;
     static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+        Some(Err(e)) => {
+            ok = false;
+            tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved");
+        }
         _ => {}
     }
     match super::manifest::flush() {
         Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        Some(Err(e)) => {
+            ok = false;
+            tracing::warn!(error = %e, "pipeline warm manifest: not saved");
+        }
         None => {}
     }
+    ok
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -315,6 +323,9 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+thread_local! {
+    pub(super) static ATTEMPT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("none") };
+}
 fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() <= HEADER || &bytes[..8] != TAG {
         return None;
@@ -479,6 +490,7 @@ pub(crate) fn passed_over() -> bool {
 
 /// Checks the cache during warming, before building the host description.
 pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
+    ATTEMPT.set("skipped");
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && on_disk(name) {
         WARMING.set((true, true));
@@ -521,9 +533,22 @@ fn read(name: &str) -> Found {
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
+        Err(e) => {
+            tracing::warn!(name, error = %e, "pipeline blob read failed");
+            Found::Damaged
+        }
+        Ok(bytes) => match validated_payload(&bytes) {
+            Some(payload) => Found::Blob(Arc::from(payload)),
+            None => {
+                let reason = if bytes.len() <= HEADER { "short" }
+                    else if &bytes[..8] != TAG { "tag" }
+                    else if u64::from_le_bytes(bytes[8..16].try_into().unwrap()) != (bytes.len() - HEADER) as u64 {
+                        "length"
+                    } else { "digest" };
+                tracing::warn!(name, reason, "pipeline blob rejected");
+                Found::Damaged
+            }
+        },
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -643,6 +668,8 @@ pub(crate) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    // Estimated transient host cost of a driver build. Cleared on all exits.
+    let _pending = crate::pressure::Ticket::new(64 << 20);
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
             let created = Instant::now();
@@ -655,6 +682,10 @@ pub(crate) fn pipeline(
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    ATTEMPT.set("accepted");
+                    if super::make::observed(name) {
+                        tracing::info!(name, us = began.elapsed().as_micros() as u64, "Arc PSO driver accepted");
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -665,6 +696,7 @@ pub(crate) fn pipeline(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    tracing::warn!(name, error = %e, "pipeline blob refused by device");
                     invalidate_indexed(name);
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -698,12 +730,15 @@ pub(crate) fn pipeline(
         }
     };
     let created = Instant::now();
+    ATTEMPT.set(if !replace { "absent" } else if found == "its blob damaged" { "damaged" } else { "refused" });
     let pso = {
         let _call = call("make", name);
         create(None)?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
+    tracing::info!(name, reason = %found, compile_ms = created.elapsed().as_millis() as u64,
+        "pipeline created without cached blob");
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",
@@ -714,20 +749,36 @@ pub(crate) fn pipeline(
     if DIR.get().is_none() {
         return Ok(pso);
     }
+    // Avoid even asking the driver for an optional blob at the safety
+    // margin. The live PSO above is independent of its persistent copy.
+    // Persistent blobs are drained to SSD. They need not be discarded
+    // when the longer-lived RAM texture cache has been trimmed.
+    let cap = super::avail_memory_headroom()
+        .map(|s| (crate::pressure::spare(s) / 16).min(crate::host::OPTIONAL_MAX))
+        .unwrap_or(0);
+    if cap == 0 {
+        note_no_room(cap, Duration::ZERO);
+        return Ok(pso);
+    }
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
-    // SAFETY: a live pipeline; the blob is copied out before it is let go.
-    let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
-        // SAFETY: the blob's own bytes, alive until it is released.
-        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-        Arc::<[u8]>::from(bytes)
-    });
+    // SAFETY: the created pipeline is still alive.
+    let blob = unsafe { pso.GetCachedBlob() };
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
-        Ok(_) => {
-            COUNTS.blob_failed.fetch_add(1, Relaxed);
+        Ok(blob) => {
+            // SAFETY: the COM owner lives through queue's copy. Never form
+            // a slice from a null pointer, even for a zero-sized blob.
+            let len = unsafe { blob.GetBufferSize() };
+            let ptr = unsafe { blob.GetBufferPointer() }.cast::<u8>();
+            if len == 0 || ptr.is_null() {
+                COUNTS.blob_failed.fetch_add(1, Relaxed);
+            } else {
+                // SAFETY: the blob exposes len contiguous bytes until released.
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+                queue(name, bytes, replace, cap);
+            }
         }
         Err(e) => {
             if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
@@ -798,11 +849,9 @@ impl ByteGate {
 
 /// The blobs' bytes queued for the writers ([`ByteGate`]).
 static QUEUED_BYTES: ByteGate = ByteGate::new();
-
-/// The most bytes queued for the writers at once, and at least what an
-/// eighth of the commit headroom allows ([`queue_cap`]).
-const QUEUE_CAP: u64 = 256 << 20;
-const QUEUE_FLOOR: u64 = 16 << 20;
+pub(super) fn writer_bytes() -> Option<u64> {
+    QUEUED_BYTES.bytes.try_lock().ok().map(|g| *g)
+}
 
 /// How long a pipeline worker (`super::make`) waits for room before its
 /// blob is not kept. Bounds the wait where a writer has stopped or the
@@ -829,11 +878,24 @@ fn room_patience() -> Duration {
     if WAITS_FOR_ROOM.get() { ROOM_PATIENCE } else { Duration::ZERO }
 }
 
-/// What the writers' queue may hold: an eighth of the commit headroom
-/// (`crate::host::available_commit_headroom`), between [`QUEUE_FLOOR`] and
-/// [`QUEUE_CAP`]; the cap if the headroom is not known.
-fn queue_cap(headroom: Option<u64>) -> u64 {
-    headroom.map_or(QUEUE_CAP, |h| (h / 8).clamp(QUEUE_FLOOR, QUEUE_CAP))
+/// Under pressure do not hold a driver blob waiting on disk, or allow a
+/// single oversized entry through an empty gate. Existing jobs still drain.
+fn reserve_blob(gate: &ByteGate, len: u64, cap: u64) -> bool {
+    if cap < crate::host::OPTIONAL_MAX {
+        return len != 0 && len <= cap && gate.acquire(len, cap, Duration::ZERO);
+    }
+    gate.acquire(len, cap, room_patience())
+}
+
+fn note_no_room(cap: u64, waited: Duration) {
+    if COUNTS.no_room.fetch_add(1, Relaxed) == 0 {
+        tracing::warn!(
+            queued_bytes = QUEUED_BYTES.queued(),
+            cap_bytes = cap,
+            waited_us = waited.as_micros() as u64,
+            "pipeline blobs: skipped optional cache write for lack of room (first occurrence)"
+        );
+    }
 }
 
 /// Set by [`save_soon`]: the next writer to take a job appends the list of
@@ -902,28 +964,18 @@ fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
 /// lookups of other creating threads go on meanwhile. A blob that finds no
 /// room in this thread's patience ([`room_patience`]: a worker's
 /// [`ROOM_PATIENCE`], none for a title thread) is not kept.
-fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
-    let len = blob.len() as u64;
-    let cap = queue_cap(crate::host::available_commit_headroom());
-    let patience = room_patience();
+fn queue(name: &str, bytes: &[u8], replace: bool, cap: u64) {
     let began = Instant::now();
-    let room = QUEUED_BYTES.acquire(len, cap, patience);
+    let room = reserve_blob(&QUEUED_BYTES, bytes.len() as u64, cap);
     let waited = began.elapsed();
     if waited >= Duration::from_millis(1) {
         COUNTS.room_wait.add(waited);
     }
     if !room {
-        if COUNTS.no_room.fetch_add(1, Relaxed) == 0 {
-            tracing::warn!(
-                queued_mb = QUEUED_BYTES.queued() / 1_000_000,
-                cap_mb = cap / 1_000_000,
-                waited_ms = patience.as_millis() as u64,
-                "pipeline blobs: the writers' queue had no room for a blob, it is not kept and is compiled again \
-                 (the first; the counts line has them all)"
-            );
-        }
+        note_no_room(cap, waited);
         return;
     }
+    let blob = Arc::<[u8]>::from(bytes);
     COUNTS.queue_bytes_peak.fetch_max(QUEUED_BYTES.queued(), Relaxed);
     let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
     queued
@@ -1102,7 +1154,7 @@ pub(crate) fn save_soon() {
 
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
+pub(crate) fn end() -> bool {
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
@@ -1112,6 +1164,7 @@ pub(crate) fn end() {
         .unwrap_or_else(|e| e.into_inner()),
     );
     say("the end");
+    COUNTS.queue.load(Acquire) == 0
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -1225,10 +1278,10 @@ mod tests {
 
         let keys: Vec<_> = (0..32).map(|i| format!("{i:032x}")).collect();
         for name in &keys {
-            queue(name, Arc::from(name.as_bytes()), false);
+            queue(name, name.as_bytes(), false, crate::host::OPTIONAL_MAX);
         }
         let last = &keys[0];
-        queue(last, Arc::from(b"replacement".as_slice()), true);
+        queue(last, b"replacement", true, crate::host::OPTIONAL_MAX);
         end();
 
         assert_eq!(COUNTS.queue.load(Acquire), 0);
@@ -1320,15 +1373,37 @@ mod tests {
     }
 
     #[test]
-    fn queue_cap_tightens_as_commit_headroom_drops() {
-        assert_eq!(queue_cap(None), QUEUE_CAP);
-        assert_eq!(queue_cap(Some(64 * GIB)), QUEUE_CAP);
-        assert_eq!(queue_cap(Some(GIB)), GIB / 8);
-        assert_eq!(queue_cap(Some(0)), QUEUE_FLOOR);
+    fn low_headroom_respects_both_limits_and_preserves_inflight_writes() {
+        use crate::host::{OPTIONAL_MAX, optional_copy_budget, ram_idle_ms, tightest_memory};
+        let gate = ByteGate::new();
+        assert!(reserve_blob(&gate, MIB, OPTIONAL_MAX));
+        for free in [1927, 1950, 2069, 3485, 4096] {
+            for sample in [Some((free * MIB, 16 * GIB)), Some((16 * GIB, free * MIB))] {
+                let cap = optional_copy_budget(sample);
+                assert_eq!(cap, 0);
+                assert!(!reserve_blob(&gate, 1, cap));
+                assert_eq!(gate.queued(), MIB);
+                let idle = match free {
+                    0..2048 => 2000,
+                    2048..4096 => 5000,
+                    _ => 10000,
+                };
+                assert_eq!(ram_idle_ms(tightest_memory(sample)), idle);
+            }
+        }
+        gate.release(MIB);
+        assert!(!reserve_blob(&gate, 1, 0));
+        assert!(!reserve_blob(&gate, MIB + 1, MIB));
+        assert_eq!(gate.queued(), 0);
+        assert!(reserve_blob(&gate, MIB, MIB));
+        gate.release(MIB);
+        assert_eq!(optional_copy_budget(None), 0);
+        assert_eq!(optional_copy_budget(Some((5 * GIB, 16 * GIB))), 128 * MIB);
+        assert_eq!(optional_copy_budget(Some((16 * GIB, 6 * GIB))), OPTIONAL_MAX);
         let mut last = 0;
         for headroom in (0..=8 * GIB).step_by(64 * MIB as usize) {
-            let cap = queue_cap(Some(headroom));
-            assert!(cap >= last && (QUEUE_FLOOR..=QUEUE_CAP).contains(&cap));
+            let cap = optional_copy_budget(Some((headroom, 64 * GIB)));
+            assert!((last..=OPTIONAL_MAX).contains(&cap));
             last = cap;
         }
     }

@@ -29,11 +29,9 @@
 //! of its accesses come after the recording. The rectangle expansion
 //! (`crate::draw`) reads its vertices at the submission: a streamed
 //! buffer's only where a pipeline got no rectangle stage and its vertex
-//! buffer is a piece (the pieces' line counts those reads). It reads a
-//! piece's system copy with a copy that fails instead of faulting
-//! (`crate::safecopy` `copy_known`): a page decommitted by then leaves the
-//! rectangles zeroed and not drawn (counted in the pieces' line), and one
-//! handed out again holds the next owner's bytes, as on the console. A
+//! buffer is a piece (the pieces' line counts those reads). Invalidate
+//! its identity before returning its memory. The copy runs under the
+//! pieces lock and finishes before the same slots can change hands. A
 //! read-back's rows (`crate::host` `read_backs`) are written to the
 //! address of the title's buffer object, which for a streamed buffer is
 //! its piece's and no memory at all (`crate::pieces`).
@@ -555,7 +553,8 @@ impl State {
         page: u32,
         pages: u32,
     ) {
-        let limit = keep_pages();
+        // Only pages just returned by the owner. Existing kept pages age out on reuse.
+        let limit = u64::from(keep_pages()).min(crate::heaps::retention().arena / PAGE as u64) as u32;
         if limit > 0 && *kept + pages <= limit {
             for p in page..page + pages {
                 let (w, b) = ((p / 64) as usize, p % 64);
@@ -747,12 +746,12 @@ impl State {
             ));
             return None;
         }
+        // larpcity/larp#6285 (ExzoTikStyle). Lock order is pager then pieces.
+        // Wait for a running copy before decommitting or reissuing the page.
+        crate::pieces::released(address, PAGE << b.order);
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
         crate::rt::released(address, PAGE << b.order);
         Some(b)
     }
@@ -859,11 +858,10 @@ impl State {
             ));
             return FreedSlots::default();
         }
+        // Sub-page trims invalidate only overlapping pieces.
+        crate::pieces::released(address, n as usize * SLOT);
+        crate::rt::released(address, n as usize * SLOT);
         s.used &= !mask;
-        // The buffers whose memory lies in the slots have their pieces
-        // released, and the ray-tracing structures named in them end.
-        crate::pieces::released(address, (n as usize) << 12);
-        crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
             return FreedSlots::single(s.gpu, longest_free(s.used).1);
@@ -1098,6 +1096,14 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         return;
     }
     let epoch = kind.epoch();
+    if past_refusal_burst(kind, epoch) {
+        kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    }
+}
+
+// LarpCity PR 6659, RussianSanta12, d544034b (GPL-3.0-or-later).
+// Consecutive refusals only count against the same pool and free generation.
+fn past_refusal_burst(kind: RefusalKind, epoch: u64) -> bool {
     let idx = kind.spin_index();
     let should_wait = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
@@ -1112,10 +1118,7 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
-        return;
-    }
-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    should_wait
 }
 
 fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
@@ -1123,7 +1126,14 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
 }
 
 fn backoff_refusal(kind: RefusalKind) {
-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    // Never park the frame thread for a Windows timer tick in a retry loop.
+    // Keep the timed path available for a controlled comparison.
+    static PARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PARK.get_or_init(|| std::env::var("LARP_REFUSAL_PARK").as_deref() == Ok("1")) {
+        backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    } else if past_refusal_burst(kind, kind.epoch()) {
+        std::thread::yield_now();
+    }
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1656,6 +1666,55 @@ mod tests {
         assert_eq!(t.used(), st.counted);
     }
 
+    // Real private committed pages, no title. Exercise 4 KiB release, one-page trim
+    // and full decommit independently of the B580 echo test in pieces/arc_rect.rs.
+    #[test]
+    #[ignore = "isolated test owns the process piece table"]
+    fn arc_rect_slot_trim_and_whole_page() {
+        use crate::pieces::{self, Reader, RectError, arc_rect};
+        arc_rect::open();
+        for case in 0..3 {
+            with_map_pool(PAGE as u64, 1, |t, st| {
+                let base = if case == 0 {
+                    st.slots(t, 2, false).unwrap()
+                } else {
+                    let address = st.block(PAGE as u64, Kind::Cpu).unwrap();
+                    t.set_used(PAGE as u64);
+                    address
+                };
+                let at = base + if case == 0 { SLOT } else { 15 * SLOT };
+                // SAFETY: the private arena owns this entire slot.
+                unsafe { (at as *mut u8).write_bytes(0x3a, 48) };
+                arc_rect::place(at, 48);
+                let (from, owner) = pieces::resolve_read(arc_rect::VERTICES, 48, Reader::Rects);
+                assert_eq!(from as usize, at);
+                let owner = owner.unwrap();
+                let mut snapshot = Vec::new();
+                owner.snapshot(&mut snapshot, 48).unwrap();
+                assert_eq!(snapshot, [0x3a; 48]);
+                assert_eq!(owner.snapshot(&mut snapshot, 49), Err(RectError::BeyondPayload));
+                assert_eq!(snapshot.len(), 48);
+                match case {
+                    0 => { st.unslot(t, at, 1, "arc release"); }
+                    1 => { trim(st, t, base, PAGE as u64, 15); }
+                    _ => {
+                        st.unblock(base, PAGE as u64, Kind::Cpu, "arc release").unwrap();
+                        t.set_used(0);
+                    }
+                }
+                assert_eq!(owner.snapshot(&mut snapshot, 48), Err(RectError::Released));
+                if case != 2 {
+                    assert_eq!(st.small[&0].used & 1, 1);
+                    assert_eq!(st.slots(t, 1, false), Some(at));
+                    arc_rect::place(at, 48);
+                    assert_eq!(owner.snapshot(&mut snapshot, 48), Err(RectError::Reissued));
+                    st.unslot(t, base, if case == 0 { 2 } else { 16 }, "arc cleanup");
+                }
+                assert_eq!(st.counted, 0);
+            });
+        }
+    }
+
     fn resource_map(virtuals: u8, sizes: &[u64]) -> Vec<u64> {
         let mut map = vec![0; 2 + 3 * sizes.len()];
         map[0] = u64::from(virtuals) | ((sizes.len() as u64 - u64::from(virtuals)) << 8);
@@ -2060,6 +2119,19 @@ mod tests {
 
     fn map_dest(map: &[u8; 40]) -> usize {
         u64::from_le_bytes(map[24..32].try_into().expect("destination slice is 8 bytes")) as usize
+    }
+
+    #[test]
+    fn arc_refusal_streak_isolated_and_reset_after_progress() {
+        reset_refusal_spin();
+        let budget = RefusalKind::Budget;
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            assert!(!past_refusal_burst(budget, 123));
+        }
+        assert!(!past_refusal_burst(RefusalKind::CpuSlots(1), 123));
+        assert!(past_refusal_burst(budget, 123));
+        assert!(!past_refusal_burst(budget, 124));
+        reset_refusal_spin();
     }
 
     #[test]

@@ -87,6 +87,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// QA only. Recreate cached descriptions on the B580 without starting a title.
+    ArcPrepare {
+        cache: PathBuf,
+        report: PathBuf,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -220,6 +225,7 @@ fn main() -> Result<()> {
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
     match cli.command {
+        Command::ArcPrepare { cache, report } => larp_gpu::pipeline::prepare::run(&cache, &report),
         Command::Inspect {
             file,
             imports,

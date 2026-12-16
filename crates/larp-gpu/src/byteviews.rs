@@ -21,6 +21,7 @@
 //! it every buffer view is made that way; where it has not (vkd3d-proton),
 //! by element as before.
 
+use crate::feature_query::FeatureQuery as _;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -129,7 +130,7 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
             let mut options = [0i32; 4];
             // SAFETY: writes `options` of the given size.
             let asked =
-                unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
+                unsafe { device.check_feature(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
             let supported = asked.is_ok() && options[1] != 0;
             let mut raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: a live device; `raw` takes a reference of its own.
@@ -162,20 +163,22 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
-/// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
+/// structured one, the format's size of a typed one). On a byte-view refusal,
+/// explicitly null the writable slot and return false. A failed TryCreate
+/// does not publish a new descriptor (ExzoTikStyle, larpcity/larp#6858).
+#[must_use]
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+) -> bool {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
-        return;
+        return true;
     };
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
@@ -190,9 +193,6 @@ pub(crate) fn srv(
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
-    if made.is_ok() {
-        crate::shows::wrote(at, Some(buffer), "as a buffer view");
-    }
     if made.is_err() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -203,8 +203,32 @@ pub(crate) fn srv(
                 size = format_args!("{:#x}", by_bytes.size),
                 stride = by_bytes.stride,
                 flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
+                "buffer view by byte offset: refused, replacing stale slot with null"
             );
         });
     }
+    finish_buffer_view(device, buffer, at, desc, made)
+}
+
+#[must_use]
+pub(crate) fn finish_buffer_view(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    result: HRESULT,
+) -> bool {
+    if result.is_ok() {
+        crate::shows::wrote(at, Some(buffer), "as a buffer view");
+        return true;
+    }
+    // Preserve the descriptor's raw/structured/typed contract, never the
+    // refused offset or length. 'at' belongs to the current writer.
+    let mut null = *desc;
+    null.Anonymous.Buffer.FirstElement = 0;
+    null.Anonymous.Buffer.NumElements = 1;
+    // SAFETY: valid BUFFER descriptor, no resource, exclusive destination.
+    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), at) };
+    crate::shows::wrote(at, None, "null after refused buffer view");
+    false
 }

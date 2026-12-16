@@ -8,6 +8,21 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_ARC_HDR_PATH").as_deref() == Ok("1"))
 }
 
+/// Isolate the exact role found in the local shader cache. No new UAV,
+/// descriptor mutation, skipped dispatch or clear. Keep HDR analysis separate.
+pub(super) fn miss_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_ARC_MISS_PROBE").as_deref() == Ok("1")
+            && crate::pipeline::arc_trace::visibility() && !enabled() && !super::light::enabled()
+    })
+}
+
+pub(crate) fn miss(p: &HostPipeline) -> bool {
+    p.compute && miss_enabled() && p.stages.first().is_some_and(|s|
+        s.shader.hash == crate::pipeline::arc_trace::REFLECTION_MISS)
+}
+
 pub(crate) struct Step {
     writes: Vec<super::writers::Pair>,
     inputs: Option<super::inputs::Read>,
@@ -98,6 +113,20 @@ pub(crate) fn begin(
     first: Option<usize>,
     bindings: Option<uav::Bindings>,
 ) -> Option<Step> {
+    if let Some(b) = bindings.as_ref().filter(|b| b.reflection) {
+        if !miss(pipeline) || b.owners.len() != 1 || b.overflow {
+            tracing::info!(window=b.window, list=list.id(), views=b.owners.len(),
+                "Arc miss target unverified");
+            return None;
+        }
+        if !super::visibility::miss_strip_budget(b.window) { return None; }
+        let p = strips::prepare_uav(list, b.owners[0].clone())?;
+        p.copy(list, false);
+        return Some(Step {
+            writes: vec![], inputs: None, window: b.window, kind,
+            pipeline: pipeline.name.clone(), probes: vec![p], volumes: vec![],
+        });
+    }
     if !enabled()
         || (!super::light::focused(pipeline)
             && !bindings.as_ref().is_some_and(|b| !b.writes.is_empty()))

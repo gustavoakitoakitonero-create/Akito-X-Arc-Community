@@ -133,6 +133,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
 use crate::object::This;
 
+pub(crate) mod audit;
+
 /// Slots a thread takes from the region at a time.
 const BLOCK: u32 = 256;
 /// Frames after its last use at which a kept view is let go, and how often
@@ -163,6 +165,7 @@ impl<T> std::ops::Deref for Apart<T> {
 }
 
 struct Heap {
+    bank: Option<audit::Bank>,
     /// Held for its slots.
     _heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -210,6 +213,7 @@ pub(crate) fn use_region(
     shifts: Option<Arc<super::host::Shifts>>,
 ) {
     let made = REGION.set(Heap {
+        bank: crate::pipeline::arc_trace::visibility().then(|| audit::Bank::new(base, slots)),
         _heap: heap.clone(),
         cpu: cpu + base as usize * step as usize,
         step: step as usize,
@@ -248,6 +252,15 @@ fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
 }
 
+// Retirement invariant from iws322112, larpcity/larp#5145 (3fe1d518, GPL-3.0).
+// Only the last list may retire a staged slot. Reset the descriptor and its
+// matching RAW adjustment together, before publishing the slot to a new writer.
+fn clear_retired(heap: &Heap, slot: u32, view: &View, held: Option<&ID3D12Resource>) {
+    debug_assert!(held.is_some() || matches!(view, View::Placed(..)));
+    super::host::clear_view(view, cpu(heap, slot), held);
+    super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
+}
+
 /// A host view in a staging slot, with the host resource it shows. Its
 /// slot is made null by [`Kept::drop`], then given back and its resource
 /// let go when its kept view is dropped, which only the order of lists
@@ -270,6 +283,9 @@ unsafe impl Sync for Staged {}
 impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
+            if let Some(bank) = &heap.bank {
+                bank.retire(self.slot);
+            }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -443,6 +459,9 @@ impl FrameSet {
         }
         self.filter.record(range.0, range.1);
         let framed = Arc::new(framed);
+        if let Some(bank) = &heap.bank {
+            bank.install(slot, self.serial, framed.stamp, framed.resolved.as_ref());
+        }
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -553,8 +572,13 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            for &slot in &slots {
-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+            debug_assert_eq!(slots.len(), framed.len());
+            for f in &framed {
+                clear_retired(heap, f.slot, &f.view, None);
+                if let Some(bank) = &heap.bank {
+                    bank.retire(f.slot);
+                }
+                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -623,7 +647,7 @@ const WAITING_MOST: usize = 1 << 16;
 /// [`find`] gave it stands: the slots stay with their views, and the
 /// views' records may be read.
 #[derive(Default)]
-pub(crate) struct Live(u64);
+pub(crate) struct Live(u64, Mutex<Option<Box<audit::Samples>>>);
 
 impl Live {
     /// Its serial, given now if it is not live: the next of the count, its
@@ -649,6 +673,7 @@ impl Live {
         if self.0 == 0 {
             return;
         }
+        self.finish_observations();
         let ready = {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.live.remove(&self.0);
@@ -915,11 +940,10 @@ impl Drop for Kept {
     /// resource, so a returned staging slot never retains a dangling
     /// descriptor to a destroyed host resource.
     fn drop(&mut self) {
-        if self.staged.resource.is_some()
+        if let Some(resource) = self.staged.resource.as_ref()
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
-            super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
+            clear_retired(heap, self.staged.slot, &self.view, Some(resource));
         }
     }
 }
@@ -1981,6 +2005,9 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         why: crate::nullviews::last(),
     };
     let is_texture = super::host::is_texture_view(&view);
+    if let Some(bank) = &heap.bank {
+        bank.install(slot, 0, stamp, resolved.as_ref());
+    }
     Ok(Arc::new(Kept {
         staged,
         view,
@@ -2084,7 +2111,31 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+// Adapted from ExzoTikStyle, larpcity/larp#6885 (GPL-3.0). A worker owns
+// its unused descriptor block, while the current frame set owns every
+// published slot. Keep the latter on the existing ORDER retirement path.
+impl Drop for Mine {
+    fn drop(&mut self) {
+        if !self.slots.is_empty() && let Some(h) = heap() {
+            h.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
+        }
+        // All field destructors, including FrameSet, run outside 'free'.
+    }
+}
+
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
+
+fn sweep_workers() -> Vec<Arc<Mutex<Mine>>> {
+    let mut registry = MINES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = Vec::with_capacity(registry.len());
+    registry.retain(|worker| {
+        let Some(worker) = worker.upgrade() else { return false };
+        held.push(worker);
+        true
+    });
+    // The registry must not span a worker lock or the last strong drop.
+    held
+}
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -2097,7 +2148,7 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&mine));
         mine
     };
 }
@@ -2368,8 +2419,7 @@ pub(crate) fn sweep() {
     }
     retire_all(ended);
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for mine in mines {
+    for mine in sweep_workers() {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
             mine.next_set(frame);
@@ -2730,6 +2780,9 @@ pub(crate) fn line(frames: f64) {
     );
     ways::line(frames);
 }
+
+#[cfg(test)]
+mod arc_retire;
 
 #[cfg(test)]
 mod tests {

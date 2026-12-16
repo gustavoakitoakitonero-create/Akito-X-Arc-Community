@@ -455,20 +455,41 @@ fn min_stride(kind: u32) -> Option<u32> {
     }
 }
 
+// LarpCity #6533 (ExzoTikStyle, f9b22d54, GPL-3.0-or-later).
+// The direct path has 64-bit offsets, unlike the scratch kernel's u32 indexing.
+pub(crate) fn record_bytes(kind: u32, stride: u32, records: u32) -> Option<u64> {
+    let min = min_stride(kind)?;
+    (records > 0 && stride >= min && stride.is_multiple_of(4))
+        .then(|| u64::from(stride) * u64::from(records))
+}
+
+#[test]
+fn arc_record_bounds() {
+    for (kind, min) in [(0, 16), (1, 20), (2, 12), (10, 12)] {
+        assert_eq!(record_bytes(kind, min, 1), Some(u64::from(min)));
+        assert_eq!(record_bytes(kind, min + 4, 2), Some(u64::from(min + 4) * 2));
+        for bad in [0, min - 4, min + 1, min + 2] {
+            assert_eq!(record_bytes(kind, bad, 1), None);
+        }
+    }
+    assert_eq!(record_bytes(10, 12, 0), None);
+    assert_eq!(record_bytes(11, 12, 1), None);
+    assert_eq!(record_bytes(2, 12, 1 << 30), Some(12_u64 << 30));
+}
+
 /// Validates record alignment and returns the scratch byte size `stride * records`.
 fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
     count_offset: Option<u64>,
 ) -> Option<u64> {
-    let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
+    if !src_offset.is_multiple_of(4) {
         return None;
     }
     if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
         return None;
     }
-    let bytes = u64::from(stride).checked_mul(u64::from(records))?;
+    let bytes = record_bytes(kind, stride, records)?;
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 

@@ -52,6 +52,6 @@ for(const [name,p] of [...sources].sort(([a],[b])=>a.localeCompare(b,'en'))){
   lines.push(name+' | '+p.license+' | '+p.url+' | '+ids.join(', '));
 }
 if(!process.exitCode){
-fs.writeFileSync('target/THIRD-PARTY-NOTICES.txt',['Akito X Arc Community 01','Windows x64 build and runtime dependency notices. Includes build tools. Unmodified crate sources are available at the versioned links below.','','Index',...lines,...[...notices].map(([k,v])=>'\n--- '+k+' ---\n'+v)].join('\n')+'\n');
+fs.writeFileSync('target/THIRD-PARTY-NOTICES.txt',['Akito X Arc Community 02','Windows x64 build and runtime dependency notices. Includes build tools. Unmodified crate sources are available at the versioned links below.','','Index',...lines,...[...notices].map(([k,v])=>'\n--- '+k+' ---\n'+v)].join('\n')+'\n');
 console.log(sources.size,'packages',notices.size,'distinct notices');
 }

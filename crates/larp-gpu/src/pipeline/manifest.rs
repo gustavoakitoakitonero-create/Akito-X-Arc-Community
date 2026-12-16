@@ -52,10 +52,32 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 44] = [
+const RUNTIME_ONLY: [&str; 66] = [
+    "LARP_DATA_DIR",
+    "LARP_CAPTURE",
+    "LARP_CAPTURE_FRAMES",
+    "LARP_ARC_ROUTE_CAPTURES",
+    "LARP_ARC_PRELOAD_KEYS",
+    "LARP_ARC_PC_GROW",
+    "LARP_ARC_UPLOAD_REFILL",
+    "LARP_ARC_UPLOAD_PLAN",
+    "LARP_ARC_TEXTURE_DRAIN",
+    "LARP_ARC_TRACE_20708",
+    "LARP_ARC_VISIBILITY",
+    "LARP_ARC_MISS_PROBE",
+    "LARP_ARC_ARG_WINDOWS",
+    "LARP_ARC_LIGHT_STRIPS",
+    "LARP_ARC_STORY_TEST",
+    "LARP_ARC_GUIDED_QA",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_DSTORAGE_PRIORITY",
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
     "LARP_BG_ECORES",
+    "LARP_CORES",
+    "LARP_ARC_PC_SPARES",
+    "LARP_EVEN_PACING",
+    "LARP_PRESENT_PACING",
     "LARP_PIPELINE_BANNER",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
     "LARP_HITCH_MS",
@@ -503,6 +525,8 @@ fn translation_settings_with_lds(float_bits: u32, arc_lds: bool) -> [u8; 32] {
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(arc_lds)]);
+    hash.update(&[u8::from(larp_shader::emit::arc_permute())]);
+    hash.update(&[u8::from(larp_shader::emit::arc_ray_hit())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -647,8 +671,35 @@ mod tests {
     }
 
     #[test]
+    fn qa_paths_and_preload_order_do_not_change_shader_identity() {
+        let id = |v: &str, shader: &str| {
+            let mut p = parts();
+            p.env = blob_env([
+                ("LARP_DATA_DIR".into(), v.into()),
+                ("LARP_CAPTURE".into(), v.into()),
+                ("LARP_ARC_PRELOAD_KEYS".into(), v.into()),
+                ("LARP_ARC_UPLOAD_REFILL".into(), v.into()),
+                ("LARP_ARC_UPLOAD_PLAN".into(), v.into()),
+                ("LARP_ARC_TEXTURE_DRAIN".into(), v.into()),
+                ("LARP_ARC_TRACE_20708".into(), v.into()),
+                ("LARP_ARC_VISIBILITY".into(), v.into()),
+                ("LARP_ARC_MISS_PROBE".into(), v.into()),
+                ("LARP_ARC_ARG_WINDOWS".into(), v.into()),
+                ("LARP_ARC_LIGHT_STRIPS".into(), v.into()),
+                ("LARP_ARC_STORY_TEST".into(), v.into()),
+                ("LARP_ARC_GUIDED_QA".into(), v.into()),
+                ("LARP_SHADER_REPLACE".into(), shader.into()),
+            ].into_iter());
+            p.identity()
+        };
+        assert_eq!(id("session1", "a"), id("session2", "a"));
+        assert_ne!(id("session1", "a"), id("session1", "b"));
+    }
+
+    #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "LARP_CORES", "LARP_PRESENT_PACING", "LARP_EVEN_PACING",
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",

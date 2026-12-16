@@ -198,6 +198,8 @@ fn build() -> &'static [u8; 32] {
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
         hash.update(&[u8::from(larp_shader::emit::arc_lds_fence())]);
+        hash.update(&[u8::from(larp_shader::emit::arc_permute())]);
+        hash.update(&[u8::from(larp_shader::emit::arc_ray_hit())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

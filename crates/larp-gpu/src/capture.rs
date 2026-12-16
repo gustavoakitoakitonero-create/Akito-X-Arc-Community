@@ -112,7 +112,14 @@ pub(crate) fn listed(n: u64) -> bool {
     let on_demand = on_demand(n);
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || on_demand || first != u64::MAX && [2, 6, 30, 80].contains(&after)
+    // Separate route-relative captures leave the supervisor's absolute
+    // startup milestones intact and always save with the actual Present ID.
+    static ROUTE: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let routed = crate::arc_bench::story_offset(n).is_some_and(|offset| {
+        ROUTE.get_or_init(|| std::env::var("LARP_ARC_ROUTE_CAPTURES").unwrap_or_default()
+            .split(',').filter_map(|f| f.trim().parse().ok()).collect()).contains(&offset)
+    });
+    named || routed || on_demand || first != u64::MAX && [2, 6, 30, 80].contains(&after)
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
@@ -265,7 +272,8 @@ pub(crate) fn wanted(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(every);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    let burst = folder().is_some() && crate::arc_bench::rgb::pixels::surface::picture(n);
+    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world || burst)
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.

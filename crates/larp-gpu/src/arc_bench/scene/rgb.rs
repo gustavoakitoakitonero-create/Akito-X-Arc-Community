@@ -10,6 +10,7 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 use windows::{Win32::Graphics::Direct3D12::*, core::Interface};
+pub(crate) mod pixels;
 
 static POOL: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -22,6 +23,9 @@ pub(crate) fn enabled() -> bool {
 }
 #[derive(Default)]
 pub(crate) struct Observations {
+    pub(crate) motion_draws: usize,
+    pub(crate) field: Vec<pixels::field::Binding>,
+    pub(crate) points: Vec<pixels::Sample>,
     pub(crate) samples: Vec<Pending>,
     pub(crate) checks: Vec<Check>,
 }
@@ -74,6 +78,12 @@ pub(crate) struct Ticket {
     pair: u64,
 }
 
+// Reserve a small independent quota for late visual QA. Capture numbering
+// is a hint only: compare the actual before/after observations by pair id.
+fn late_target(clock: u64, targets: &[u64]) -> bool {
+    targets.iter().any(|n| n.abs_diff(clock) <= 1)
+}
+
 fn ticket(
     list: &HostList,
     input: &ID3D12Resource,
@@ -81,8 +91,21 @@ fn ticket(
 ) -> Option<Ticket> {
     let clock = crate::queue::presented().saturating_add(1);
     let start = super::super::scene_at()?;
-    if clock < start || clock - start >= 6000 || list.compute || input.as_raw() == output.as_raw() {
+    if clock < start || list.compute || input.as_raw() == output.as_raw() {
         return None;
+    }
+    if clock - start >= 6000 {
+        static TARGETS: OnceLock<Vec<u64>> = OnceLock::new();
+        static LATE: AtomicU64 = AtomicU64::new(0);
+        let targets = TARGETS.get_or_init(|| {
+            std::env::var("LARP_ARC_RGB_TARGETS").unwrap_or_default().split(',')
+                .filter_map(|s| s.trim().parse().ok()).take(16).collect()
+        });
+        if !late_target(clock, targets) && !pixels::surface::includes(clock) {
+            return None;
+        }
+        let n = LATE.fetch_add(1, Relaxed);
+        return (n < 96).then_some(Ticket { clock, pair: 6001 + n });
     }
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let pair = NEXT.fetch_add(1, Relaxed);
@@ -96,12 +119,15 @@ pub(crate) fn before(
     d: &crate::xess::Dispatch,
     input: &ID3D12Resource,
     output: &ID3D12Resource,
+    depth: &ID3D12Resource,
+    motion: &ID3D12Resource,
 ) -> Option<Ticket> {
     static PRE: OnceLock<bool> = OnceLock::new();
     if !enabled() || !*PRE.get_or_init(|| std::env::var("LARP_ARC_RGB_BEFORE").as_deref() == Ok("1")) {
         return None;
     }
     let t = ticket(list, input, output)?;
+    pixels::input(list,d,&t,input,depth,motion);
     copy(list, d.color, input, d.render, "before", t.clock, t.pair);
     Some(t)
 }
@@ -221,13 +247,13 @@ fn channels(format: i32, p: &[u8]) -> Option<[u16; 3]> {
         _ => None,
     }
 }
-pub(super) fn record(stage: &str, clock: u64, pair: u64, layout: Layout, rows: [&[u8]; 3]) {
+pub(super) fn record<const N: usize>(stage: &str, clock: u64, pair: u64, layout: Layout, rows: [&[u8]; N]) {
     use std::fmt::Write;
     let Some(step) = layout.pixel_bytes() else {
         return;
     };
     let w = layout.width as usize;
-    let mut packed = String::with_capacity(3 * COLUMNS * 12);
+    let mut packed = String::with_capacity(N * COLUMNS * 12);
     let mut bad = 0u32;
     let mut black = 0u32;
     let mut green = 0u32;
@@ -274,7 +300,21 @@ pub(super) fn record(stage: &str, clock: u64, pair: u64, layout: Layout, rows: [
             }
         }
     }
-    tracing::info!(stage,clock,pair,width=w,height=layout.height,format=layout.format,bad,black,green,short,rgb=%packed,"Arc RGB rows");
+    if N == 1 {
+        tracing::info!(stage,clock,pair,width=w,height=layout.height,y=super::wide_top(layout.height,3),
+            format=layout.format,bad,black,green,short,rgb=%packed,"Arc RGB upper");
+    } else {
+        tracing::info!(stage,clock,pair,width=w,height=layout.height,format=layout.format,bad,black,green,short,rgb=%packed,"Arc RGB rows");
+    }
+}
+
+#[test]
+fn late_rgb_only_near_target() {
+    assert!(!late_target(41006, &[]));
+    assert!(late_target(41005, &[41006]));
+    assert!(late_target(41007, &[41006]));
+    assert!(!late_target(41008, &[41006]));
+    assert!(!late_target(u64::MAX, &[0]));
 }
 
 #[test]

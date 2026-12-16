@@ -44,6 +44,7 @@
 //! layer's by the panel four times a second ([`now`]).
 
 pub(crate) mod arc_ranges;
+pub(crate) mod arc_commit;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -196,7 +197,8 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     let watch = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         arc_ranges::track(pool, resource, desc.Width, arc_ranges::Kind::Committed)
     } else { None };
-    tag(resource, pool, place_of(heap), bytes, watch);
+    let requested = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { desc.Width } else { 0 };
+    tag(resource, pool, place_of(heap), requested, bytes, watch);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -204,15 +206,34 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, None);
+    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, desc.SizeInBytes, None);
+}
+
+/// A virtual buffer over memory already accounted for by its owner. Attach the
+/// existing lifetime tag to the resource, not to the heap. No COM ownership
+/// of the buffer and no extra commit, tile or residency charge.
+pub(crate) fn virtual_buffer(pool: Pool, buffer: &ID3D12Resource, size: u64, kind: arc_ranges::Kind) {
+    debug_assert!(matches!(kind, arc_ranges::Kind::Reserved | arc_ranges::Kind::Alias));
+    if let Some(ticket) = arc_ranges::track(pool, buffer, size, kind) {
+        tag(buffer, pool, Place::Card, size, 0, Some(ticket));
+    }
+}
+
+/// Record an uncharged view of a heap already counted by its owner.
+/// Its tag follows this resource's lifetime, not the underlying heap's.
+pub(crate) fn placed_view(pool: Pool, buffer: &ID3D12Resource, size: u64,
+    heap: &ID3D12Heap, offset: u64, kind: arc_ranges::Kind) {
+    if let Some(ticket) = arc_ranges::linked(pool, buffer, size, kind, heap.as_raw() as usize, offset) {
+        tag(buffer, pool, Place::Card, size, 0, Some(ticket));
+    }
 }
 
 /// Track the underlying heap lifetime, not the lifetime of every possible alias.
 pub(crate) fn heap_with_buffer(pool: Pool, heap: &ID3D12Heap, buffer: &ID3D12Resource, size: u64) {
     // SAFETY: the caller just created this heap and its first buffer at offset zero.
     let desc = unsafe { heap.GetDesc() };
-    let watch = arc_ranges::track(pool, buffer, size, arc_ranges::Kind::BackingHeap);
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, watch);
+    let watch = arc_ranges::linked(pool, buffer, size, arc_ranges::Kind::BackingHeap, heap.as_raw() as usize, 0);
+    tag(heap, pool, place_of(&desc.Properties), size, desc.SizeInBytes, watch);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -240,8 +261,9 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, watch: Option<arc_ranges::Ticket>) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, watch }));
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, requested: u64, bytes: u64, watch: Option<arc_ranges::Ticket>) {
+    let lifetime = arc_commit::new(pool.name(), place, requested, bytes);
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, watch, lifetime }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -270,6 +292,7 @@ struct Tag {
     place: Place,
     bytes: u64,
     watch: Option<arc_ranges::Ticket>,
+    lifetime: u64,
 }
 
 #[repr(C)]
@@ -313,6 +336,7 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            arc_commit::end(tag.lifetime);
         }
         left
     }

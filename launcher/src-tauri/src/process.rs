@@ -189,6 +189,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_INT8_DIR",
     "LARP_OWNED",
     "LARP_RT",
+    "LARP_ARC_STALL_SAMPLE",
+    "LARP_ARC_REMOVAL_WATCH",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
@@ -219,8 +221,8 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
-// Opt-in for one launcher invocation. This keeps inline queries and valid DXR
-// bindings, but removes scene geometry. Never persist a diagnostic as an option.
+// Explicit RT-off or the per-invocation override keeps valid DXR bindings
+// but supplies an empty scene. Only applies to Play.
 fn arc_rt_mode(kind: Kind, empty_scene: bool) -> &'static str {
     if kind == Kind::Play && empty_scene { "off" } else { "hardware" }
 }
@@ -357,8 +359,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    let rt = arc_rt_mode(
+        kind,
+        launch.rt == "off" || std::env::args_os().skip(1).any(|arg| arg == "--arc-empty-tlas"),
+    );
+    if rt == "off" {
+        child.env("LARP_ARC_STALL_SAMPLE", "1").env("LARP_ARC_REMOVAL_WATCH", "1");
+    }
     child
-        .env("LARP_RT", arc_rt_mode(kind, std::env::args_os().skip(1).any(|arg| arg == "--arc-empty-tlas")))
+        .env("LARP_RT", rt)
         .env(
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
@@ -1063,6 +1072,9 @@ mod tests {
             },
             ..Default::default()
         };
+        let mut config = config;
+        config.launch.rt = "off".into();
+        config.launch.resolution = "1920x1080".into();
         for mode in ["quality", "balanced", "performance"] {
             let patch = crate::settings::Values::from([
                 ("upscaler".into(), "xess".into()),
@@ -1080,6 +1092,10 @@ mod tests {
                 .find(|(name, _)| *name == std::ffi::OsStr::new(k))
                 .and_then(|(_, v)| v).and_then(|v| v.to_str());
             assert_eq!(value("LARP_XESS_FG"), None);
+            assert_eq!(value("LARP_RT"), Some("off"));
+            assert_eq!(value("LARP_ARC_STALL_SAMPLE"), Some("1"));
+            assert_eq!(value("LARP_ARC_REMOVAL_WATCH"), Some("1"));
+            assert_eq!(value("LARP_RESOLUTION"), Some("1920x1080"));
             assert_eq!(value("LARP_XESS_PATH"), root.join("xess").to_str());
             assert!(value("LARP_MFG_UNLOCKER").is_none());
         }
@@ -1091,6 +1107,37 @@ mod tests {
         assert_eq!(arc_rt_mode(Kind::Play, true), "off");
         assert_eq!(arc_rt_mode(Kind::Shaders, true), "hardware");
         assert_eq!(arc_rt_mode(Kind::Profile, true), "hardware");
+    }
+
+    #[test]
+    fn portable_bundle_requires_local_shaders_and_starts_with_hardware_rt() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"marker").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("AkitoXArcCore.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let missing = prepare_command(&config, &root, Kind::Play).unwrap_err();
+        assert!(missing.to_string().contains("Missing 'shader-replace'"));
+        let bundled = root.join("shader-replace");
+        fs::create_dir_all(&bundled).unwrap();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
+        use std::ffi::OsStr;
+        assert_eq!(vars[OsStr::new("LARP_SHADER_REPLACE")], Some(bundled.as_os_str()));
+        assert_eq!(vars[OsStr::new("LARP_RT")], Some(OsStr::new("hardware")));
+        for name in ["LARP_FRAME_GENERATOR", "LARP_FRAME_GENERATION", "LARP_MFG_UNLOCKER", "LARP_XESS_FG"] {
+            assert!(vars.get(OsStr::new(name)).copied().flatten().is_none());
+        }
     }
 
     #[test]

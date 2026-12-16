@@ -324,6 +324,20 @@ fn masks_the_observed_word_only() {
 #[test]
 #[ignore = "isolated B580 DIRECT, with and without thin recording"]
 fn arc_budget_parts_keep_query_and_order() {
+    static WORDS: [AtomicU64; 768] = [const { AtomicU64::new(0) }; 768];
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    parts_and_order(&WORDS, &LATEST, false);
+}
+
+#[test]
+#[ignore = "isolated B580 DIRECT with 8-command selective span"]
+fn arc_span_query_and_order() {
+    static WORDS: [AtomicU64; 97] = [const { AtomicU64::new(0) }; 97];
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    parts_and_order(&WORDS, &LATEST, true);
+}
+
+fn parts_and_order<const N: usize>(words: &'static [AtomicU64; N], latest: &'static AtomicU64, span: bool) {
     use crate::query;
     let gpu = host().unwrap();
     assert!(gpu.is_arc_b580() && late());
@@ -370,14 +384,16 @@ fn arc_budget_parts_keep_query_and_order() {
     let write: extern "system" fn(This, u64, u32, u32, u32) = unsafe { transmute(table[69]) };
     let finish: extern "system" fn(This) -> i32 = unsafe { transmute(table[9]) };
     let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(q.slot(10)) };
-    const N: usize = 768;
-    static WORDS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-    static LATEST: AtomicU64 = AtomicU64::new(0);
+    if span {
+        assert!(!thin, "test charges only the immediate back list");
+        assert_eq!(std::env::var("LARP_ARC_DIRECT_MESH_SPAN").as_deref(), Ok("8"));
+    }
     begin(raw, heap.0, query::OCCLUSION, 0);
-    for (i, w) in WORDS.iter().enumerate() {
+    for (i, w) in words.iter().enumerate() {
+        if span { super::arc_part::test_mesh_charge(raw); }
         assert_eq!(barrier(raw, 1, &super::UAV_BARRIER), 0);
         write(raw, w.as_ptr() as u64, i as u32 + 1, 0, 0);
-        write(raw, LATEST.as_ptr() as u64, i as u32 + 1, 0, 0);
+        write(raw, latest.as_ptr() as u64, i as u32 + 1, 0, 0);
     }
     end(raw, heap.0, query::OCCLUSION, 0);
     assert_eq!(finish(raw), S_OK);
@@ -395,25 +411,28 @@ fn arc_budget_parts_keep_query_and_order() {
         sleep(Duration::from_millis(1));
     };
     assert!(gate.is_closed());
-    assert!(WORDS.iter().all(|w| w.load(Ordering::Acquire) == 0));
+    assert!(words.iter().all(|w| w.load(Ordering::Acquire) == 0));
     assert_eq!(query::landed(at), query::OLD);
     drop(gate);
     while Instant::now() < deadline
-        && (query::landed(at) != 0 || LATEST.load(Ordering::Acquire) != N as u64)
+        && (query::landed(at) != 0 || latest.load(Ordering::Acquire) != N as u64)
     {
         pump();
         sleep(Duration::from_millis(1));
     }
     assert_eq!(query::landed(at), 0);
-    assert_eq!(LATEST.load(Ordering::Acquire), N as u64);
-    for (i, w) in WORDS.iter().enumerate() {
+    assert_eq!(latest.load(Ordering::Acquire), N as u64);
+    for (i, w) in words.iter().enumerate() {
         assert_eq!(w.load(Ordering::Acquire), i as u64 + 1);
     }
     let limit: usize = std::env::var("LARP_ARC_LIST_BUDGET")
         .unwrap()
         .parse()
         .unwrap();
-    let expected = if limit == 0 {
+    let expected = if span {
+        assert_eq!(limit, 384);
+        N.div_ceil(8)
+    } else if limit == 0 {
         1
     } else {
         (N + 1).div_ceil(limit)
@@ -528,7 +547,7 @@ fn arc_descriptor_heaps_survive_guest_replacement() {
         let list = host.new_list_for(queue == COMPUTE).unwrap();
         let initial = Arc::strong_count(owner);
         let mut state = crate::draw::State::default();
-        let first = state.recorded_slot_for_test(&list, &guest);
+        let (first, shifts) = state.recorded_slot_for_test(&list, &guest);
         let recorded_id = list.id();
         list.keep_descriptor_heap(owner);
         assert_eq!(Arc::strong_count(owner), initial + 2);
@@ -539,7 +558,8 @@ fn arc_descriptor_heaps_survive_guest_replacement() {
         let _ = replacement.host().unwrap();
         let probe = host.new_list_for(queue == COMPUTE).unwrap();
         let mut rebound = crate::draw::State::default();
-        let _ = rebound.recorded_slot_for_test(&probe, &guest);
+        let (_, prior) = rebound.recorded_slot_for_test(&probe, &guest);
+        assert_eq!(prior, shifts);
         let gate = QueueGate::new(host, queue, TIMEOUT);
         let before = queue_state(host, queue).signalled;
         host.execute_late(vec![detached], vec![0], queue, [0; 2]);
@@ -566,7 +586,8 @@ fn arc_descriptor_heaps_survive_guest_replacement() {
         let free = new.free_for_test();
         let other = new.dynamic(8).unwrap();
         assert_eq!(first, other.first);
-        let next = rebound.recorded_slot_for_test(&probe, &guest);
+        let (next, fresh) = rebound.recorded_slot_for_test(&probe, &guest);
+        assert_ne!(fresh, shifts, "t253 must resolve to the replacement heap");
         assert!(next >= first + 8);
         probe.close();
         probe.release();
@@ -587,6 +608,56 @@ fn arc_descriptor_heaps_survive_guest_replacement() {
         drop(other);
         assert_eq!(new.free_for_test(), free);
         assert!(host.log_messages().is_none());
-        println!("Arc B580 queue {queue}: old heap retired after fence {}, replacement intact", pending.signalled);
+        println!("Arc B580 queue {queue}: old heap retired after fence {}, t252 scratch slot and t253 replacement intact", pending.signalled);
     }
+}
+
+// Two real queues, one host-owned buffer. Record accesses through the same
+// path used by views and defer execution of the compute queue with a bounded gate.
+#[test]
+#[ignore = "isolated Arc B580 and LARP_ASYNC_COMPUTE=1 LARP_DEFER_LISTS=0"]
+fn arc_held_ranges_on_two_queues() {
+    use crate::askwhy::{Ask, Who};
+    let host = host().expect("DX12 host");
+    assert!(adapter_name(host).contains("B580") && late());
+    assert_eq!(for_kind(COMPUTE_KIND), COMPUTE);
+    let producer = queue(COMPUTE_KIND);
+    let consumer = queue(DIRECT);
+    static DATA: [u64; 8192] = [0; 8192];
+    let base = DATA.as_ptr() as u64;
+    let copy = crate::shadow::arc_held_fixture(base);
+    let read = |l: &GuestObject, at: u64| {
+        copy.owned_use(super::host_list(l.0).unwrap(), base + at, 64, Ask::sized(Who::TableSrv, 64));
+    };
+    let a = list(COMPUTE_KIND, false);
+    let b = list(DIRECT, false);
+    let c = list(DIRECT, false);
+    let writer = super::host_list(a.0).unwrap();
+    copy.gpu_writes_directory(writer, base, 65536);
+    copy.gpu_writes(writer, base + 256, 64);
+    read(&b, 320);
+    read(&c, 288);
+    let before = queue_state(host, COMPUTE).signalled;
+    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    submit(&producer, &a);
+    let sent = queue_state(host, COMPUTE).signalled;
+    assert!(sent > before);
+    submit(&consumer, &b);
+    let independent = queue_state(host, GRAPHICS);
+    assert!(independent.waited_for_other < sent, "disjoint span waited: {independent:?}");
+    submit(&consumer, &c);
+    let overlap = queue_state(host, GRAPHICS);
+    assert!(gate.is_closed(), "test gate timed out");
+    assert!(overlap.signalled > independent.signalled);
+    assert_eq!(overlap.waited_for_other, sent, "missing overlap wait: {overlap:?}");
+    assert!(overlap.completed < overlap.signalled);
+    drop(gate);
+    let start = Instant::now();
+    while queue_state(host, GRAPHICS).completed < overlap.signalled {
+        assert!(start.elapsed() < TIMEOUT);
+        sleep(Duration::from_millis(1));
+    }
+    assert_ne!(queue_state(host, GRAPHICS).completed, u64::MAX);
+    assert_ne!(queue_state(host, COMPUTE).completed, u64::MAX);
+    println!("B580 compute fence={sent}, disjoint={independent:?}, overlapping={overlap:?}, completion verified");
 }

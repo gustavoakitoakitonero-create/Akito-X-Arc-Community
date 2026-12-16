@@ -46,8 +46,32 @@ fn fault(kind: &str, reason: i32, details: std::fmt::Arguments<'_>) {
     }
 }
 
-pub(super) fn removed(reason: i32, captured: bool) {
+pub(super) fn removed(device: &ID3D12Device, reason: i32, captured: bool) {
     fault("fatal", reason, format_args!("captured={captured}"));
+    if dred_hw_on() && let Some(base) = RECORD_BASE.get() {
+        // A submitter can terminate the process before the fence worker
+        // wakes. Keep an independent snapshot even when LINE is held.
+        if let Err(e) = fatal_snapshot(device, base, reason) {
+            tracing::warn!(error = %e, "Arc fatal DRED snapshot unavailable");
+        }
+    }
+}
+
+fn fatal_snapshot(device: &ID3D12Device, base: &std::path::Path, reason: i32) -> io::Result<()> {
+    // Do not publish a claimed slot before the diagnostic calls. Another
+    // reporting thread can finish first. No queue wait or submission lock.
+    let mut bytes = Vec::new();
+    writeln!(
+        bytes, "snapshot pid={} unix_ms={} frame={} reason=0x{:08X}",
+        std::process::id(), millis(), crate::frame::current(), reason as u32
+    )?;
+    first_record(device, &mut bytes)?;
+    writeln!(bytes, "end unix_ms={}", millis())?;
+    match File::create_new(base.with_extension("dred.log")) {
+        Ok(mut file) => file.write_all(&bytes),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 // LINE is held. Record the exact observation before DRED, without touching
@@ -119,7 +143,11 @@ pub(super) fn start(host: &Host) {
     let device = host.device.clone();
     let fence = host.fences[crate::queues::GRAPHICS].clone();
     let dred = dred_hw_on();
-    if dred && std::env::var("LARP_ARC_VA_WATCH").as_deref() == Ok("1") {
+    let watch_ranges = std::env::var_os("LARP_ARC_VA_WATCH").map_or_else(
+        || cfg!(feature = "arc-dred-compute") && compute_trace(),
+        |v| v == "1",
+    );
+    if dred && watch_ranges {
         crate::hostmem::arc_ranges::enable();
     }
     if dred && (compute_trace() || dred_on()) {
@@ -198,7 +226,7 @@ fn watch(device: ID3D12Device, fence: ID3D12Fence, mut file: File, dred: bool) -
     writeln!(file, "end unix_ms={}", millis())
 }
 
-fn first_record(device: &ID3D12Device, file: &mut File) -> io::Result<()> {
+fn first_record(device: &ID3D12Device, file: &mut impl Write) -> io::Result<()> {
     let Ok(info) = device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
         return writeln!(file, "dred unavailable");
     };
@@ -372,6 +400,20 @@ mod tests {
             .0 as u32;
         let reason = query_reason(&observer);
         assert_eq!(reason as u32, expected);
+        // The main flight lock is still held. No cooperation with the
+        // observer is required and a second fatal path cannot replace it.
+        if dred_hw_on() {
+            fatal_snapshot(&observer, &path, reason).unwrap();
+            let specific = path.with_extension("dred.log");
+            let first = std::fs::read_to_string(&specific).unwrap();
+            assert!(first.contains(&format!("reason=0x{expected:08X}")));
+            assert!(first.contains("nodes=") || first.contains("breadcrumbs_error="));
+            assert!(first.lines().last().unwrap().starts_with("end unix_ms="));
+            fatal_snapshot(&observer, &path, 0).unwrap();
+            assert_eq!(std::fs::read_to_string(&specific).unwrap(), first);
+            println!("DRED recorded with LINE held, first report kept: {first}");
+            std::fs::remove_file(specific).unwrap();
+        }
         write_fault(&path, "fatal", reason, format_args!("captured=true")).unwrap();
         write_fault(&path, "fatal", 0, format_args!("overwrite")).unwrap();
         let emergency = path.with_extension("fatal.log");

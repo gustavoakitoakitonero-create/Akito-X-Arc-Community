@@ -44,11 +44,14 @@
 //! the push the pool may give the slot to a view on any thread at once, and
 //! that view's making must find the hold over. So no record is ever written
 //! in a slot whose hold stands, and one clock, this module's, ends both.
+//! Indexed buffer views share this clock. Their GPU descriptor and stride
+//! survive a cleared title record until view_slot_returning.
 //!
 //! The pool has no count of its own and `desc_view_pool_alloc` returns 0
 //! from an empty list, untested by its callers. More than [`LIMIT`] slots
-//! waiting is taken as a fault of this module's: the oldest are pushed
-//! early, their holds ended first all the same, counted and said once.
+//! waiting is a pressure alarm. Count it without revoking a hold or
+//! handing the pool a slot an outstanding submission can still read.
+//! Keep collecting completions on later sends and frees without blocking.
 //!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
@@ -62,7 +65,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, 
 /// is taken (module comment).
 const FRAMES: u64 = 3;
 
-/// Slots waiting at most. The pool holds 327,680; a driven run frees up to
+/// Pressure threshold, not a fence. The pool holds 327,680; a driven run frees up to
 /// some 2,800 a frame.
 const LIMIT: usize = 65_536;
 
@@ -97,7 +100,7 @@ impl Queue {
     }
 
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
-    /// entries whose wait is over (or that exceed `LIMIT`).
+    /// entries whose wait is over. The second result counts over-budget polls.
     fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
         if self.entries.is_empty() {
             return (Vec::new(), 0, 0);
@@ -112,23 +115,17 @@ impl Queue {
             self.stamped += 1;
         }
         let mut ready = Vec::new();
-        let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
-            let over = self.entries.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
+            if w.stamp == 0 || finished < w.stamp {
                 break;
             }
-            let was_stamped = w.stamp != 0;
-            early += u64::from(over && (!was_stamped || finished < w.stamp));
             waited_frames += frame.saturating_sub(w.frame);
             ready.push(w.slot);
             self.entries.pop_front();
-            if was_stamped {
-                self.stamped -= 1;
-            }
+            self.stamped -= 1;
         }
-        (ready, early, waited_frames)
+        (ready, u64::from(self.entries.len() > LIMIT), waited_frames)
     }
 }
 
@@ -143,7 +140,7 @@ static PUSH: AtomicUsize = AtomicUsize::new(0);
 
 const DEFERRED: usize = 0;
 const PUSHED: usize = 1;
-const EARLY: usize = 2;
+const PRESSURE: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
@@ -154,7 +151,7 @@ const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
-static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_SAID: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics: the slots in [`QUEUE`], by their record's address, for
 /// [`nulled`].
 #[cfg(feature = "diagnostics")]
@@ -169,7 +166,12 @@ pub(crate) fn waits(slot: u64) -> bool {
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
 pub fn placed(push: usize) {
-    PUSH.store(push, Relaxed);
+    PUSH.store(push, Release);
+}
+
+/// Only a pool with a registered return path can release held views.
+pub(crate) fn active() -> bool {
+    PUSH.load(Acquire) != 0
 }
 
 /// The title freed the view slot at `slot` (its record's address), and the
@@ -190,7 +192,7 @@ pub fn defer(slot: u64) {
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
-    let (ready, early, waited_frames) = {
+    let (ready, pressure, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
         q.push(slot, frame);
@@ -205,7 +207,7 @@ pub fn defer(slot: u64) {
         out
     };
     if push != 0 {
-        finish_send(push, ready, early, waited_frames);
+        finish_send(push, ready, pressure, waited_frames);
     }
 }
 
@@ -218,7 +220,7 @@ pub(crate) fn send() {
     if push == 0 || !HAS_WAITING.load(Acquire) {
         return;
     }
-    let (ready, early, waited_frames) = {
+    let (ready, pressure, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
@@ -232,19 +234,18 @@ pub(crate) fn send() {
         }
         out
     };
-    finish_send(push, ready, early, waited_frames);
+    finish_send(push, ready, pressure, waited_frames);
 }
 
-fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
+fn finish_send(push: usize, ready: Vec<u64>, pressure: u64, waited_frames: u64) {
     if waited_frames > 0 {
         FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
     }
-    if early > 0 {
-        FRAME[EARLY].fetch_add(early, Relaxed);
-        if EARLY_SAID.swap(1, Relaxed) == 0 {
+    if pressure > 0 {
+        FRAME[PRESSURE].fetch_add(pressure, Relaxed);
+        if PRESSURE_SAID.swap(1, Relaxed) == 0 {
             tracing::warn!(
-                "freed view slots: more than {LIMIT} wait to go back to the title's pool; the oldest go back before \
-                 their lists have finished (said once; counted in the periodic line)"
+                "freed view slots: more than {LIMIT} wait to go back to the title's pool; waiting for completed submissions"
             );
         }
     }
@@ -324,8 +325,8 @@ static NULLED_SAID: AtomicU64 = AtomicU64::new(0);
 static NULLED_BY: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
 
 /// The periodic line (diagnostics builds): per frame, the frees held back
-/// and the slots pushed, how long they waited, those pushed early for the
-/// limit (must be 0), and the host slots made null while they waited
+/// and the slots pushed, how long they waited, polls over the pressure
+/// threshold (normally zero), and the host slots made null while they waited
 /// ([`nulled`]), then those of texture and other views by what they showed.
 pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
@@ -335,13 +336,13 @@ pub(crate) fn line(frames: f64) {
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
-                 on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
+                 on average), {:.2} polls with over {LIMIT} waiting (expected 0); host slots made \
                  null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
                  {:.2}; now {waiting} wait, the most since the start {}",
                 c[DEFERRED] / frames,
                 c[PUSHED] / frames,
                 if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },
-                c[EARLY] / frames,
+                c[PRESSURE] / frames,
                 c[NULLED_WAITING] / frames,
                 c[NULLED_WAITING + 1] / frames,
                 MOST.load(Relaxed),
@@ -387,23 +388,20 @@ mod tests {
             w.stamp = started.max(1);
         }
         let mut ready = Vec::new();
-        let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
+            if w.stamp == 0 || finished < w.stamp {
                 break;
             }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
             waited_frames += frame.saturating_sub(w.frame);
             ready.push(w.slot);
             q.pop_front();
         }
-        (ready, early, waited_frames)
+        (ready, u64::from(q.len() > LIMIT), waited_frames)
     }
 
     #[test]
-    fn queue_stamp_cursor_matches_full_scan_and_limit_eviction() {
+    fn queue_stamp_cursor_matches_full_scan_and_holds_over_budget() {
         let mut fast = Queue::new();
         let mut reference: VecDeque<Waiting> = VecDeque::new();
         let mut slot = 0x1000u64;
@@ -456,7 +454,7 @@ mod tests {
         assert!(fast.entries.is_empty());
         assert_eq!(fast.stamped, 0);
 
-        // Exceed LIMIT while stamped == 0 (all unstamped -> early eviction must not underflow stamped).
+        // Exceed LIMIT while stamped == 0 (all unstamped, none reusable).
         for _ in 0..=LIMIT + 10 {
             slot += 0x20;
             fast.push(slot, frame);
@@ -465,7 +463,8 @@ mod tests {
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
-        assert_eq!(got.1, 11);
+        assert_eq!(got.1, 1);
+        assert!(got.0.is_empty());
         assert_eq!(fast.stamped, 0);
         check_invariant(&fast, &reference);
 
@@ -475,7 +474,8 @@ mod tests {
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
-        assert_eq!(fast.stamped, LIMIT);
+        assert_eq!(fast.stamped, LIMIT + 11);
+        assert!(got.0.is_empty());
         for _ in 0..5 {
             slot += 0x20;
             fast.push(slot, frame);
@@ -484,9 +484,20 @@ mod tests {
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
-        assert_eq!(got.1, 5);
-        assert_eq!(fast.stamped, LIMIT - 5);
+        assert_eq!(got.1, 1);
+        assert!(got.0.is_empty());
+        assert_eq!(fast.stamped, LIMIT + 11);
         check_invariant(&fast, &reference);
+
+        // Completing the older stamp must not release the last five.
+        let released = fast.take_ready(frame, started, started);
+        assert_eq!(released.0.len(), LIMIT + 11);
+        assert_eq!(released.1, 0);
+        assert_eq!(fast.entries.len(), 5);
+        assert_eq!(fast.stamped, 0);
+        assert!(fast.take_ready(frame + FRAMES, started + 1, started).0.is_empty());
+        assert_eq!(fast.take_ready(frame + FRAMES, started + 1, started + 1).0.len(), 5);
+        assert!(fast.entries.is_empty());
     }
 
     #[test]

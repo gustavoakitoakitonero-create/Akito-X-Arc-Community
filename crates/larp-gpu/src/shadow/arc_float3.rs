@@ -16,6 +16,7 @@ fn arc_b580_float3_byte_readback() {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT;
     use windows::core::{Interface, s};
 
+    assert_eq!(agility::D3D12SDKVersion, crate::feature_query::SDK);
     let gpu = host().unwrap();
     assert!(gpu.is_arc_b580());
     let info: ID3D12InfoQueue = gpu.device.cast().expect("debug layer required");
