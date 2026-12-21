@@ -92,6 +92,13 @@ enum Command {
         cache: PathBuf,
         report: PathBuf,
     },
+    /// Validate Vulkan 1.3/1.4 bootstrap, physical GPU, queues, memory budget,
+    /// Win32 swapchain presentation, and XeSS Vulkan SR probe (VK01).
+    VkProbe {
+        /// Number of real base frames to present through the Win32 swapchain.
+        #[arg(long, default_value_t = 6)]
+        frames: u32,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -219,6 +226,10 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    larp_gpu::set_frame_report_hooks(
+        larp_core::logging::enter_frame_report,
+        larp_core::logging::exit_frame_report,
+    );
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(build = std::hint::black_box(BUILD_ID), "Akito X Arc build");
     larp_tracy::thread_name("larp-main");
@@ -226,6 +237,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::ArcPrepare { cache, report } => larp_gpu::pipeline::prepare::run(&cache, &report),
+        Command::VkProbe { frames } => run_vk_probe(frames),
         Command::Inspect {
             file,
             imports,
@@ -281,6 +293,108 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
     }
+}
+
+fn run_vk_probe(frames: u32) -> Result<()> {
+    let report = larp_vk::run_vk01_validation(frames).map_err(anyhow::Error::from)?;
+    println!("Akito X ARC — Vulkan VK01 Hardware Validation");
+    println!(
+        "GPU        : {} (vendor=0x{:04X}, device=0x{:04X}, type={})",
+        report.identity.name,
+        report.identity.vendor_id,
+        report.identity.device_id,
+        report.identity.device_type_label()
+    );
+    println!(
+        "Vulkan API : {} (conformance {}.{}.{}.{})",
+        report.identity.api_version,
+        report.identity.conformance[0],
+        report.identity.conformance[1],
+        report.identity.conformance[2],
+        report.identity.conformance[3]
+    );
+    println!(
+        "Driver     : {} ({})",
+        report.identity.driver_name, report.identity.driver_info
+    );
+    println!(
+        "Queues     : graphics={}, compute={:?} (dedicated={}), transfer={:?} (dedicated={})",
+        report.queues.graphics_family,
+        report.queues.compute_family,
+        report.queues.has_dedicated_compute,
+        report.queues.transfer_family,
+        report.queues.has_dedicated_transfer
+    );
+    println!(
+        "Memory     : VRAM={} MiB (budget={} MiB, cap={} MiB), Sys={} MiB | dev={:?}, ReBAR={:?}, upload={:?}, readback={:?}",
+        report.memory.device_local_heap_bytes / (1024 * 1024),
+        report.memory.device_local_budget_bytes / (1024 * 1024),
+        report.memory.operational_vram_cap_bytes / (1024 * 1024),
+        report.memory.system_heap_bytes / (1024 * 1024),
+        report.memory.device_local_type,
+        report.memory.rebar_device_host_type,
+        report.memory.host_upload_type,
+        report.memory.host_readback_type
+    );
+    println!(
+        "Features   : vk1.4={}, dynRender={}, sync2={}, timeline={}, BDA={}, descIdx={}, descBuf={}, GPL={}, pipeBin={}, shaderObj={}, EDS3={}, mesh={}/{}, RT={}/{}/{}, subgroup={}[{}..{}]",
+        report.capabilities.vulkan_1_4,
+        report.capabilities.dynamic_rendering,
+        report.capabilities.synchronization2,
+        report.capabilities.timeline_semaphore,
+        report.capabilities.buffer_device_address,
+        report.capabilities.descriptor_indexing,
+        report.capabilities.descriptor_buffer,
+        report.capabilities.graphics_pipeline_library,
+        report.capabilities.pipeline_binary,
+        report.capabilities.shader_object,
+        report.capabilities.extended_dynamic_state3,
+        report.capabilities.task_shader,
+        report.capabilities.mesh_shader,
+        report.capabilities.acceleration_structure,
+        report.capabilities.ray_query,
+        report.capabilities.ray_tracing_pipeline,
+        report.capabilities.subgroup_size,
+        report.capabilities.min_subgroup_size,
+        report.capabilities.max_subgroup_size
+    );
+    println!(
+        "Swapchain  : {}x{}, images={}, format={}, presentMode={}, presented={}, timeline={}",
+        report.swapchain.width,
+        report.swapchain.height,
+        report.swapchain.image_count,
+        report.swapchain.format,
+        report.swapchain.present_mode,
+        report.swapchain.frames_presented,
+        report.swapchain.timeline_value_reached
+    );
+    let r = &report.render_vk02;
+    println!(
+        "VK02 Render: {}x{}, gpu_mem={} KiB, ReBAR={}, pipe_cache={} B, clear={:?}, tex={:?}, depth={:?}, blend={:?}, timeline={}",
+        r.width,
+        r.height,
+        r.allocated_gpu_bytes / 1024,
+        r.rebar_used_for_geometry,
+        r.pipeline_cache_bytes,
+        r.clear_corner_pixel,
+        r.textured_bg_pixel,
+        r.depth_occluded_opaque_pixel,
+        r.alpha_blended_pixel,
+        r.timeline_value_reached
+    );
+    match report.xess_vk {
+        Some(x) => println!(
+            "XeSS VK SR : {}.{}.{} (exports={}, min_api={:?}, dev_exts={:?})",
+            x.version.major,
+            x.version.minor,
+            x.version.patch,
+            x.vk_exports_present,
+            x.min_vk_api_version,
+            x.required_device_extensions
+        ),
+        None => println!("XeSS VK SR : libxess.dll not found"),
+    }
+    Ok(())
 }
 
 fn show_config() -> Result<()> {

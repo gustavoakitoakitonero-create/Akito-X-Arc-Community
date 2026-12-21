@@ -13,6 +13,12 @@ pub struct Hardware {
     os: String,
 }
 
+impl Hardware {
+    pub fn is_b580(&self) -> bool {
+        self.vendor_id == Some(0x8086) && self.device_id == Some(0xe20b)
+    }
+}
+
 #[cfg(windows)]
 pub fn detect() -> Hardware {
     use windows::{

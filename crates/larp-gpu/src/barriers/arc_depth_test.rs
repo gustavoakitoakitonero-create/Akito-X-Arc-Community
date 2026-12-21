@@ -22,6 +22,8 @@ use crate::host::{Host, HostList, host, transition, wait_test_support};
 use crate::object::{S_OK, This};
 use crate::resource::{self, HostTexture};
 
+mod precision;
+
 struct TitleTexture(IUnknown, Arc<HostTexture>);
 
 impl TitleTexture {

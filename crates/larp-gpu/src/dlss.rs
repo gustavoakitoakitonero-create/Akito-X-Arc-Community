@@ -1652,28 +1652,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
             };
-            if crate::xess::dispatch(xess, list, state, &asked).is_err() {
+            let Ok(camera) = crate::xess::dispatch(xess, list, state, &asked) else {
                 return;
-            }
+            };
             code = FFX_OK;
-            crate::dlssfg::dispatched(
-                list,
-                title_list,
-                &crate::dlssfg::Dispatched {
-                    depth,
-                    vectors,
-                    render,
-                    upscale,
-                    vectors_scale: scale,
-                    jitter,
-                    reset,
-                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
-                    fov: read(desc, 0x1A4),
-                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
-                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
-                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-                },
-            );
+            let dispatched = crate::dlssfg::Dispatched {
+                depth,
+                vectors,
+                render,
+                upscale,
+                vectors_scale: scale,
+                jitter,
+                reset,
+                planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                fov: read(desc, 0x1A4),
+                depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+            };
+            if let Some((window, pair)) = camera {
+                crate::dlssfg::arc_bridge_camera(list.id(), window, pair, &dispatched);
+            }
+            crate::dlssfg::dispatched(list, title_list, &dispatched);
         });
         if !ran {
             static SAID: AtomicBool = AtomicBool::new(false);

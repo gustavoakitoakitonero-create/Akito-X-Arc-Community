@@ -19,12 +19,16 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) struct Bindings {
+    pub(crate) direction_family: Option<&'static str>,
+    pub(crate) direction_target: Option<Arc<HostTexture>>,
+    pub(crate) direction_ambiguous: bool,
     motion: Option<usize>,
+    pub(crate) motion_tex: Option<Arc<HostTexture>>,
     pub(super) reflection: bool,
     pub(super) writes: Vec<super::writers::Region>,
     buffers_only: bool,
     pub(super) inputs: super::inputs::Inputs,
-    pub(super) window: u64,
+    pub(crate) window: u64,
     list: u64,
     pub(super) owners: Vec<Arc<HostTexture>>,
     pub(super) overflow: bool,
@@ -69,7 +73,13 @@ pub(crate) fn collect(
         return (bind(), None);
     };
     let _scope = Scope(BIND.replace(Some(Bindings {
+        direction_family: if p.compute && !list.compute {
+            crate::arc_bench::rgb::pixels::direction::extra_family(p,window)
+        } else {None},
+        direction_target: None,
+        direction_ambiguous: false,
         motion: None,
+        motion_tex: None,
         reflection: super::hdr::miss(p),
         writes: Vec::new(),
         buffers_only: !super::light::focused(p),
@@ -82,6 +92,9 @@ pub(crate) fn collect(
     })));
     let ok = bind();
     let result = BIND.take();
+    if ok && p.compute && field::on() {
+        crate::arc_bench::rgb::pixels::direction::record(list,p,window,"compute_bind");
+    }
     if ok && p.compute && let Some(owner) = result.as_ref().and_then(|b| b.motion) {
         field::compute(list, p, window, owner);
     }
@@ -135,9 +148,22 @@ pub(crate) fn note(list: &HostList, copy: &Arc<HostTexture>) {
     BIND.with_borrow_mut(|active| {
         if let Some(bindings) = active
             && bindings.list == list.id()
+            && bindings.direction_family.is_some()
+        {
+            if let Some(previous) = &bindings.direction_target {
+                bindings.direction_ambiguous |= !Arc::ptr_eq(previous, copy);
+            } else {
+                bindings.direction_target = Some(copy.clone());
+            }
+        }
+        if let Some(bindings) = active
+            && bindings.list == list.id()
             && bindings.motion.is_none() && field::on()
         {
             bindings.motion = field::bound(copy);
+            if bindings.motion.is_some() && crate::arc_bench::rgb::pixels::upper_enabled() {
+                bindings.motion_tex = Some(copy.clone());
+            }
         }
         if let Some(bindings) = active
             && bindings.list == list.id()

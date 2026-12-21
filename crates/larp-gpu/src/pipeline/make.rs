@@ -52,13 +52,13 @@ const TIER_NO_DEPTH_OTHER: u8 = 3;
 fn selected_keys(s: &str) -> HashSet<String> {
     s.split(',').map(str::trim)
         .filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit()))
-        .take(12).map(str::to_ascii_lowercase).collect()
+        .take(18).map(str::to_ascii_lowercase).collect()
 }
 
 fn selected(key: &str) -> bool {
     static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
     KEYS.get_or_init(|| selected_keys(&std::env::var("LARP_ARC_PRELOAD_KEYS").unwrap_or_default()))
-        .contains(key)
+        .contains(key) || (early_mesh_trial() && super::early_mesh::KEYS.contains(&key))
 }
 
 pub(super) fn observed(key: &str) -> bool {
@@ -68,13 +68,17 @@ pub(super) fn observed(key: &str) -> bool {
         .take(256).map(str::to_ascii_lowercase).collect()).contains(key)
 }
 
+fn selected_budget() -> bool {
+    avail_memory_headroom().is_some_and(|budget| {
+        budget.0.min(budget.1) >= 8 << 30 && crate::pressure::spare(budget) >= 4 << 30
+    })
+}
+
 fn keep_selected(key: &str) -> bool {
     if !selected(key) || !prior_draws().contains(key) || !crate::host::initialized_arc_b580().unwrap_or(false) {
         return false;
     }
-    let admit = avail_memory_headroom().is_some_and(|budget| {
-        budget.0.min(budget.1) >= 8 << 30 && crate::pressure::spare(budget) >= 4 << 30
-    });
+    let admit = selected_budget();
     tracing::info!(key, admit, "B580: requested previously drawn PSO");
     admit
 }
@@ -87,7 +91,7 @@ fn arc_preload_keys_exact_bounded() {
     assert!(set.contains(wanted));
     assert!(!set.contains("6e9417680d3836eddab068eb5fef8533"));
     let list = (0..20).map(|v| format!("{v:032x}")).collect::<Vec<_>>().join(",");
-    assert_eq!(selected_keys(&list).len(), 12);
+    assert_eq!(selected_keys(&list).len(), 18);
     assert!(selected_keys("").is_empty());
 }
 
@@ -187,19 +191,44 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only the explicit "all" mode includes them.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Retention { Default, Base, All }
+enum Retention { Default, Base, All, DrawnQuads }
 
 fn retention(raw: &str) -> Retention {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "drawn-quads" => Retention::DrawnQuads,
         "base" => Retention::Base,
         "all" | "1" | "on" => Retention::All,
         _ => Retention::Default,
     }
 }
 
-fn extra_retention(variant: bool) -> bool {
+// LarpCity d241fd198 (#1640). Keep previously used masks through the
+// normal retention path. No guess from a base key or a target-set match.
+// The existing QA.9 exact-key floor applies before every optional creation.
+fn drawn_quad_eligible(variant: bool, tier: u8, key: &str, drawn: &HashSet<String>) -> bool {
+    variant && tier == TIER_DRAWN && drawn.contains(key)
+}
+
+fn quad_memory_ok(room: Option<(u64,u64)>, spare: u64) -> bool {
+    room.is_some_and(|(commit, ram)| commit.min(ram) >= 8 << 30) && spare >= 4 << 30
+}
+
+fn extra_retention(variant: bool, tier: u8, key: &str) -> bool {
     static MODE: OnceLock<Retention> = OnceLock::new();
     let mode = *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()));
+    if mode == Retention::DrawnQuads {
+        if !variant || !drawn_quad_eligible(variant, tier, key, prior_draws())
+            || crate::host::initialized_arc_b580() != Some(true) {
+            return false;
+        }
+        static QUAD: PreloadGate = PreloadGate(AtomicU64::new(0));
+        let ok = QUAD.allows(8 << 30, || {
+            let room = avail_memory_headroom();
+            room.filter(|b| quad_memory_ok(room, crate::pressure::spare(*b)))
+        });
+        tracing::debug!(key, ok, "B580 drawn quad admission");
+        return ok;
+    }
     if mode == Retention::Default || (variant && mode != Retention::All) {
         return false;
     }
@@ -373,10 +402,10 @@ impl Pending {
             return false;
         }
         let tier = self.preload_tier();
-        (tier == TIER_DRAWN && self.base.is_none() && self.asked.load(Ordering::Relaxed) == u64::MAX
+        (tier == TIER_DRAWN && self.asked.load(Ordering::Relaxed) == u64::MAX
             && keep_selected(self.key()))
             || (tier != TIER_NONE && preload_allowed_for(tier))
-            || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
+            || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some(), tier, self.key()))
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -500,6 +529,13 @@ impl Pending {
             let kept = if compute {
                 &KEPT_COMPUTE
             } else if keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX {
+                if made.is_some() && self.base.is_some() {
+                    static RESIDENT: AtomicU64 = AtomicU64::new(0);
+                    let resident = RESIDENT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if resident.is_power_of_two() {
+                        tracing::info!(resident, key=%self.key, "Arc resident quad masks");
+                    }
+                }
                 &KEPT_PRELOADED
             } else {
                 &KEPT_FOR_DRAWS
@@ -597,12 +633,16 @@ impl Pending {
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+    key_with_state(shaders, graphics.map(GraphicsState::describe).unwrap_or_default())
+}
+
+fn key_with_state<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, state: &str) -> String {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(GraphicsState::describe).unwrap_or_default().as_bytes());
+    key.update(state.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -1364,9 +1404,110 @@ fn lazy_pipelines() -> bool {
 /// Share one snapshot with the list reader. A title creation can win the
 /// race with listed() and put a pipeline on the workers' queue first.
 /// Mark it *before* either path can warm and discard a previously used PSO.
+// Use the source key only to order work. The shared Pending, host object,
+// manifest lookup, blob, residency policy and persisted keys use key_of.
+// Evaluate before shared(): a native D32 and a promoted D16 may share a PSO.
+pub(super) fn d16_history<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, g: Option<&GraphicsState>) -> Option<String> {
+    let state = g?.d16_preload_description()?;
+    Some(key_with_state(shaders, &state))
+}
+
+fn previous_key(p: &Pending) -> Option<String> {
+    d16_history(p.shaders.iter().map(|s| (s.stage, s.hash.as_str())), p.graphics.as_deref())
+}
+
+pub(super) fn in_history(set: &HashSet<String>, key: &str, previous: Option<&str>) -> bool {
+    set.contains(key) || previous.is_some_and(|old| set.contains(old))
+}
+
 fn prior_draws() -> &'static HashSet<String> {
     static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
     DRAWN.get_or_init(super::created::drawn)
+}
+
+// Trial only. Never request a different shader pair or a quad when an exact
+// record is absent. Re-use the title's Pending so a racing creation is safe.
+fn early_mesh_trial() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ARC_VK_EARLY_MESH").as_deref() == Ok("pair-v1")
+        && lazy_pipelines() && crate::host::on_vkd3d()
+        && crate::host::initialized_arc_b580() == Some(true))
+}
+
+fn early_pending(item: super::early_mesh::Replay) -> Option<Pending> {
+    let listed = super::created::listed(&item.body)?;
+    if listed.key() != item.key { return None; }
+    let shaders = vec![super::shader("mesh", &item.mesh), super::shader("pixel", &item.pixel)];
+    let p = Pending::new(shaders, Some(listed.graphics()?));
+    (p.key() == item.key && super::skipped_shader(&p.shaders).is_none()).then_some(p)
+}
+
+#[test]
+#[ignore = "read-only QA.9 pipeline history fixture"]
+fn vk04_early_mesh_roundtrip() {
+    let dir = std::path::PathBuf::from(std::env::var_os("ARC_LOCAL_PIPELINES").unwrap());
+    let drawn = super::created::read_keys(&dir.join(super::created::DRAWN_FILE));
+    let history = super::early_mesh::KEYS.map(|k| drawn.contains(k));
+    assert_eq!(history, [true, true]);
+    let records = super::early_mesh::read(&dir, history).unwrap();
+    assert_eq!(records.len(), 2);
+    for (item, wanted) in records.into_iter().zip(super::early_mesh::KEYS) {
+        let graphics = super::created::listed(&item.body).unwrap().graphics().unwrap();
+        let p = early_pending(item).unwrap();
+        assert_eq!(p.key(), wanted);
+        assert!(!p.computes());
+        let same = shared(Pending::new(p.shaders.clone(), Some(graphics)));
+        assert!(Arc::ptr_eq(&same, &shared(p)));
+        eprintln!("verified mesh PSO {wanted}");
+    }
+}
+
+fn begin_early_mesh() {
+    let complete = || LISTED_QUEUED.store(true, Ordering::Release);
+    if !early_mesh_trial() {
+        complete();
+        return;
+    }
+    let history = super::early_mesh::KEYS.map(|k| prior_draws().contains(k));
+    let Some(dir) = super::blobs::dir() else { complete(); return };
+    if !history.contains(&true) || !selected_budget() {
+        tracing::info!(?history, "Arc early mesh: no history or insufficient headroom");
+        complete();
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("arc-early-mesh".into()).spawn(move || {
+        struct Finish;
+        impl Drop for Finish {
+            fn drop(&mut self) { LISTED_QUEUED.store(true, Ordering::Release); }
+        }
+        let _finish = Finish;
+        let began = Instant::now();
+        let records = match super::early_mesh::read(dir, history) {
+            Ok(records) => records,
+            Err(e) => {
+                tracing::warn!(error = %e, "Arc early mesh: read failed, retaining lazy path");
+                return;
+            }
+        };
+        let matched = records.len();
+        let mut offered = 0;
+        for item in records {
+            if !selected_budget() { break; }
+            if let Some(p) = early_pending(item) {
+                let p = shared(p);
+                p.mark_preload_drawn();
+                queue(&p);
+                offered += 1;
+                tracing::info!(guest_key = %p.key(), "Arc early mesh: offered to existing queue");
+            }
+        }
+        tracing::info!(?history, matched, offered, ms = began.elapsed().as_millis() as u64,
+            "Arc early mesh: scan complete");
+    });
+    if let Err(e) = spawned {
+        complete();
+        tracing::warn!(error = %e, "Arc early mesh: no reader, retaining lazy path");
+    }
 }
 
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
@@ -1388,7 +1529,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
             if std::env::var("LARP_WARM_MANIFEST").as_deref() == Ok("verify") {
                 super::manifest::load();
             }
-            LISTED_QUEUED.store(true, Ordering::Relaxed);
+            begin_early_mesh();
             tracing::info!(drawn = prior_draws().len(), "pipelines: selective startup for lazy compilation");
             progress();
         } else {
@@ -1396,8 +1537,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
+    let old = if prior_draws().is_empty() && !lazy { None } else { previous_key(&p) };
     let p = shared(p);
-    if !p.computes() && prior_draws().contains(p.key()) {
+    if !p.computes() && in_history(prior_draws(), p.key(), old.as_deref()) {
         p.mark_preload_drawn();
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
@@ -1405,7 +1547,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     }
     if lazy && !p.computes() {
         static QUADS: OnceLock<HashSet<String>> = OnceLock::new();
-        if QUADS.get_or_init(super::created::quads).contains(p.key()) {
+        if in_history(QUADS.get_or_init(super::created::quads), p.key(), old.as_deref()) {
             let q = shared(Pending::quad_of(&p));
             q.mark_preload_drawn();
             queue(&q);
@@ -1447,6 +1589,7 @@ fn listed() {
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
         let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
+        let mut d16_hints = 0u64;
         // Pace the producer between batches, outside all queue locks.
         let mut remaining = 0;
         for listed in &list {
@@ -1469,8 +1612,14 @@ fn listed() {
             };
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-            let p = shared(Pending::new(shaders, graphics));
-            if drawn_keys.contains(p.key()) {
+            let pending = Pending::new(shaders, graphics);
+            let old = if drawn_keys.is_empty() && with_variant.is_empty() { None } else { previous_key(&pending) };
+            // For a migrated quad, prepare only the recorded pair. Do not expand
+            // the set to every pipeline targeting the newly promoted format.
+            let variant = variant || old.as_ref().is_some_and(|k| with_variant.contains(k));
+            let p = shared(pending);
+            if in_history(drawn_keys, p.key(), old.as_deref()) {
+                d16_hints += u64::from(!drawn_keys.contains(p.key()));
                 p.mark_preload_drawn();
                 drawn_marked += 1;
             }
@@ -1478,7 +1627,9 @@ fn listed() {
             queued += 1;
             if variant {
                 let q = shared(Pending::quad_of(&p));
-                if drawn_keys.contains(q.key()) {
+                let old_quad = old.as_deref().map(quad_key);
+                if in_history(drawn_keys, q.key(), old_quad.as_deref()) {
+                    d16_hints += u64::from(!drawn_keys.contains(q.key()));
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
@@ -1491,6 +1642,7 @@ fn listed() {
             queued,
             quad_mask_variants = variants,
             drawn_preloads = drawn_marked,
+            d16_history_hints = d16_hints,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -1602,18 +1754,23 @@ fn progress() {
         let mut shown: Option<(u64, u64)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let listed_ready = LISTED_QUEUED.load(Ordering::Acquire);
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold && listed_ready && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
                     AVAILABLE.notify_all();
                     sync_driver_compiler_priority(false);
                     tracing::info!(
                         made,
+                        loaded_from_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                        made_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                        already_on_disk_skipped = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                        pipeline_queue_peak = QA_HOLD_PEAK.load(Ordering::Relaxed),
                         deferred_memory = DEFERRED_MEMORY.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
@@ -1913,25 +2070,50 @@ fn start(p: &Arc<Pending>, priority: u8) {
     // Consult history and headroom outside QUEUE. Only change the order
     // inside the drawn lane. A real request, compute and the shader
     // conflict lookahead retain priority. Retention rechecks pressure.
-    let prefer_drawn = priority == QUEUED && p.base.is_none()
+    // LarpCity 19d6bdbcf (#970), restricted to exact previously drawn
+    // keys. A base match never requests or admits its quad variant.
+    let prefer_drawn = priority == QUEUED
         && p.preload_tier() == TIER_DRAWN && keep_selected(p.key());
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority, prefer_drawn) {
         if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            let outstanding=WAITING.fetch_add(1,Ordering::Relaxed)+1;
+            PEAK.fetch_max(outstanding,Ordering::Relaxed);
+            if HOLD.load(Ordering::Relaxed) { QA_HOLD_PEAK.fetch_max(outstanding,Ordering::Relaxed); }
         }
-        AVAILABLE.notify_one();
+        // Trial workers can remain asleep above the active cap. A single
+        // notification could otherwise strand a job on an ineligible worker.
+        if vk_workers().is_some() && !bulk_building() {
+            AVAILABLE.notify_all();
+        } else {
+            AVAILABLE.notify_one();
+        }
+    }
+}
+
+// Same B580 default for a direct start and the paired launcher. Explicit
+// overrides still win. Pressure and the actual thread pool gate admission.
+fn arc_world_default(logical: usize, b580: bool) -> usize {
+    if b580 { 6 } else { (logical / 6).clamp(1, 3) }
+}
+
+fn arc_start_default(logical: usize, ram_gib: Option<u64>, b580: bool) -> (usize, usize) {
+    if b580 {
+        let n = 6.min(memory_cap(ram_gib)).max(1);
+        (n, n)
+    } else {
+        (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib))
     }
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
+/// (`!bulk_building()`): six on B580, otherwise MiniXS #501's logical CPU limit,
 /// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = arc_world_default(logical, crate::host::initialized_arc_b580() == Some(true));
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1956,10 +2138,76 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
 
+// VK04 trials keep a fixed six-worker startup. After the menu, the retained
+// pool can service explicit requests while the smaller background cap limits
+// speculative work. The normal DX12 and Vulkan paths keep their own defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VkWorkers {
+    retained: usize,
+    background: usize, // zero selects the demand-based trial
+}
+
+impl VkWorkers {
+    fn parse(value: &str) -> Option<Self> {
+        let (retained, background) = match value {
+            "642" => (4, 2),
+            "662" => (6, 2),
+            "664" => (6, 4),
+            "666" => (6, 6),
+            "auto" => (6, 0),
+            _ => return None,
+        };
+        Some(Self { retained, background })
+    }
+
+    fn limits(self, requested: usize, pressure: usize) -> (usize, usize) {
+        if self.background != 0 {
+            return (self.background.min(pressure), self.retained);
+        }
+        // Only grow for queued on-screen requests, never to drain speculative
+        // work. Preserve forward progress even when background admission closes.
+        let demand = match requested { 0..=1 => 2, 2..=5 => 4, _ => 6 };
+        (2.min(pressure), demand.min(pressure.clamp(2, self.retained)))
+    }
+}
+
+fn vk_workers() -> Option<VkWorkers> {
+    static POLICY: OnceLock<Option<VkWorkers>> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let value = std::env::var("LARP_ARC_VK_WORKERS").ok()?;
+        if std::env::var("LARP_GRAPHICS_API").as_deref() != Ok("vulkan")
+            || !crate::host::on_vkd3d() || crate::host::initialized_arc_b580() != Some(true)
+            || std::env::var("LARP_PIPELINE_WORKERS").as_deref() != Ok("6")
+        {
+            return None;
+        }
+        let policy = VkWorkers::parse(&value)?;
+        tracing::info!(%value, ?policy, "Arc VK04 pipeline worker trial");
+        Some(policy)
+    })
+}
+
+#[test]
+fn vk04_pipeline_admission() {
+    for (v, retained, bg) in [("642",4,2),("662",6,2),("664",6,4),("666",6,6)] {
+        let plan = VkWorkers::parse(v).unwrap();
+        assert_eq!(plan.limits(12, 32), (bg,retained));
+        assert_eq!(plan.limits(0, 1), (1,retained));
+        assert_eq!(leaves(retained, retained, false), true);
+        assert!(!leaves(5, retained, true));
+    }
+    let auto = VkWorkers::parse("auto").unwrap();
+    for (requested, pressure, expected) in [(0,8,(2,2)), (2,8,(2,4)), (6,8,(2,6)), (8,0,(0,2)), (9,3,(2,3))] {
+        assert_eq!(auto.limits(requested,pressure), expected);
+    }
+    assert_eq!(VkWorkers::parse("668"), None);
+}
+
 fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
+    let policy = vk_workers();
     loop {
         if leaves(worker, steady, holding_input()) {
             queue.done(worker);
@@ -1968,11 +2216,17 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
         // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
         // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
         // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
-        let popped = if bulk_building() || worker < cap.min(crate::pressure::background()) {
+        let pressure = crate::pressure::background();
+        let (allowed, req_cap) = policy.map_or((cap.min(pressure), req_cap),
+            |p| p.limits(queue.requested.len(), pressure));
+        let popped = if bulk_building() || worker < allowed {
             queue.pop(worker)
         } else if worker < req_cap {
             queue.pop_requested(worker)
         } else {
+            if policy.is_some() {
+                queue.done(worker);
+            }
             None
         };
         if let Some(p) = popped {
@@ -2065,11 +2319,12 @@ fn worker_count() -> (usize, usize) {
     };
     let (steady, while_held) = match asked {
         Some(n) => (n, n),
-        None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
+        None => arc_start_default(logical, ram_gib, crate::host::initialized_arc_b580() == Some(true)),
     };
     let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok())
         .map_or(steady, |n| n.clamp(1, while_held.max(1)));
+    let workers = vk_workers().map_or(workers, |p| p.retained.min(while_held));
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
@@ -2404,6 +2659,7 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
+static QA_HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
 
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
@@ -2412,7 +2668,8 @@ fn say_drained() {
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
         super::shed_dxil();
-        tracing::debug!(
+        tracing::info!(
+            pipeline_queue_peak = peak,
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
@@ -2568,4 +2825,92 @@ mod tests {
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
     }
+}
+
+
+#[test]
+fn arc9_history_only_after_exact_promotion() {
+    let stages = [("mesh", "abcd"), ("pixel", "fedc")];
+    let mut g = GraphicsState::default();
+    g.test_depth(55, 55);
+    let original = key_of(stages.into_iter(), Some(&g));
+    let history = HashSet::from([original.clone(), quad_key(&original)]);
+    assert!(d16_history(stages.into_iter(), Some(&g)).is_none());
+    g.test_depth(55, 40);
+    let actual = key_of(stages.into_iter(), Some(&g));
+    assert_ne!(actual, original);
+    assert!(!history.contains(&actual));
+    let old = d16_history(stages.into_iter(), Some(&g)).unwrap();
+    assert_eq!(old, original);
+    assert!(in_history(&history, &actual, Some(&old)));
+    assert!(in_history(&history, &quad_key(&actual), Some(&quad_key(&old))));
+    assert!(!history.contains(&quad_key(&actual)));
+    assert!(!history.contains(&d16_history([("mesh", "abcd"), ("pixel", "feed")].into_iter(), Some(&g)).unwrap()));
+    assert!(!history.contains(&d16_history([("vertex", "abcd"), ("pixel", "fedc")].into_iter(), Some(&g)).unwrap()));
+    g.test_depth(40, 40);
+    assert_eq!(actual, key_of(stages.into_iter(), Some(&g)));
+    assert!(d16_history(stages.into_iter(), Some(&g)).is_none());
+    assert!(d16_history([("compute", "abcd")].into_iter(), None).is_none());
+    assert_eq!(history.len(), 2);
+}
+
+#[test]
+fn arc9_workers_remain_available_after_menu() {
+    let (steady, held) = arc_start_default(16, Some(31), true);
+    assert_eq!((steady, held, arc_world_default(16, true)), (6,6,6));
+    for worker in 0..6 {
+        assert!(!leaves(worker,steady,true));
+        assert!(!leaves(worker,steady,false));
+    }
+    assert_eq!(arc_world_default(16,false),2);
+    assert_eq!(arc_start_default(16,Some(31),false),
+               (default_workers_for(16,Some(31)),hold_workers_for(16,Some(31))));
+    assert_eq!(effective_compile_slots(6,None),1);
+    assert_eq!(effective_compile_slots(6,Some(8u64<<30)),6);
+}
+
+#[test]
+fn arc9r_exact_quad_does_not_promote_its_base() {
+    let base = "6450c98b69a8d165c85031b985438eed";
+    let quad = quad_key(base);
+    assert_eq!(quad, "b7a4cfc472701b66c32ee801143c0343");
+    let keys = selected_keys(&quad);
+    assert!(keys.contains(quad.as_str()) && !keys.contains(base));
+    assert!(!selected_keys(base).contains(quad.as_str()));
+}
+
+#[test]
+fn arc9s_quad_uses_exact_drawn_history_only() {
+    let k = "6450c98b69a8d165c85031b985438eed";
+    let q = quad_key(k);
+    let drawn = HashSet::from([q.clone()]);
+    assert!(retention(" Drawn-Quads ") == Retention::DrawnQuads);
+    assert!(retention("drawn") == Retention::Default);
+    assert!(drawn_quad_eligible(true, TIER_DRAWN, &q, &drawn));
+    assert!(!drawn_quad_eligible(false, TIER_DRAWN, &q, &drawn));
+    assert!(!drawn_quad_eligible(true, TIER_NONE, &q, &drawn));
+    assert!(!drawn_quad_eligible(true, TIER_DRAWN, &q, &HashSet::from([k.to_owned()])));
+}
+
+#[test]
+fn arc9s_quad_headroom_gate() {
+    let g=1u64 << 30;
+    assert!(quad_memory_ok(Some((8*g,8*g)),4*g));
+    for budget in [None, Some((8*g-1,16*g)), Some((16*g,8*g-1))] {
+        assert!(!quad_memory_ok(budget, 8*g));
+    }
+    assert!(!quad_memory_ok(Some((10*g,9*g)),4*g-1));
+}
+
+#[test]
+#[ignore]
+fn arc9s_verify_drawn_mask_history() {
+    let p=std::path::PathBuf::from(std::env::var_os("ARC_DRAW_AKITO").unwrap());
+    let load=|name:&str| std::fs::read_to_string(p.join(name)).unwrap()
+        .split_whitespace().map(str::to_owned).collect::<HashSet<_>>();
+    let drawn=load("drawn-pipelines.txt");
+    let bases=load("quad-pipelines.txt");
+    let ready=bases.iter().filter(|k| drawn_quad_eligible(true,TIER_DRAWN,&quad_key(k),&drawn)).count();
+    assert!(ready>0 && ready<=bases.len());
+    eprintln!("Arc history drawn={} bases={} exact_quad={}",drawn.len(),bases.len(),ready);
 }

@@ -43,13 +43,45 @@ pub fn definitions() -> Vec<Definition> {
         .collect()
 }
 
+// The native Battlemage F10 menu writes its current names. The Akito
+// editor and DX11V use the older names, also accepted by Battlemage.
+fn launcher_key(name: &str) -> &str {
+    match name {
+        "object_detail_distance" => "lod_scale",
+        "texture_distance_all" => "tex_lod_scale_global",
+        "texture_distance_high_mat" => "tex_lod_scale_mat_high",
+        "texture_distance_medium_mat" => "tex_lod_scale_mat_med",
+        "texture_distance_low_mat" => "tex_lod_scale_mat_low",
+        "texture_distance_buildings" => "tex_lod_scale_buildings",
+        "texture_distance_objects" => "tex_lod_scale_objects",
+        "texture_distance_hd_models" => "tex_lod_scale_hd",
+        "texture_distance_lone_hd" => "tex_lod_scale_orphan_hd",
+        "texture_distance_distant" => "tex_lod_scale_lod",
+        "texture_distance_far_1" => "tex_lod_scale_slod1",
+        "texture_distance_far_2" => "tex_lod_scale_slod2",
+        "texture_distance_far_3" => "tex_lod_scale_slod3",
+        "texture_distance_far_4" => "tex_lod_scale_slod4",
+        "texture_upgrades_a_frame" => "max_tex_upgrades_per_frame",
+        "decoration_texture_shift" => "decoration_resolution_shift",
+        "texture_level_bias" => "manual_mip_bias",
+        "people_texture_limit" => "ped_max_texture_quality",
+        "people_props_texture_limit" => "ped_prop_max_texture_quality",
+        "vehicle_texture_limit" => "vehicle_max_texture_quality",
+        "weapon_texture_limit" => "weapon_max_texture_quality",
+        _ => name,
+    }
+}
+
 fn entry(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();
     if line.starts_with([';', '#', '[']) {
         return None;
     }
     let (key, value) = line.split_once('=')?;
-    Some((key.trim(), value.split([';', '#']).next()?.trim()))
+    // Battlemage migrates lod_scale when F10 saves. Keep one launcher key
+    // for the two spellings so duplicate overrides cannot accumulate.
+    let key = launcher_key(key.trim());
+    Some((key, value.split([';', '#']).next()?.trim()))
 }
 
 fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
@@ -68,7 +100,7 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
         .map(|choice| choice.text)
 }
 
-fn parse(text: &str) -> Values {
+pub(crate) fn parse(text: &str) -> Values {
     let mut values = Values::new();
     for (key, value) in text
         .trim_start_matches('\u{feff}')
@@ -127,8 +159,13 @@ fn comment_only(line: &str) -> Option<String> {
     Some(format!("{leading}{}", &value[i..]))
 }
 
-fn rewrite(text: &str, changes: &Values) -> Result<String> {
-    let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
+pub(crate) fn rewrite(text: &str, changes: &Values) -> Result<String> {
+    // Only the complete Visual Stability request can disable the hidden warp override.
+    let disable_warp = changes.get("frame_warp").is_some_and(|v| v == "off")
+        && crate::qa::visual_picture()?.iter().all(|(k, v)| changes.get(k) == Some(v));
+    let defs: HashMap<_, _> = SETTINGS.iter()
+        .filter(|def| !def.ini_only() || (def.key == "frame_warp" && disable_warp))
+        .map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
@@ -182,6 +219,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         if let Some(new) = changes.get(key) {
             if new != DEFAULT && last.get(key) == Some(&i) {
                 let (prefix, value) = line.split_once('=').unwrap();
+                let prefix = prefix.replacen(prefix.trim(), key, 1);
                 let after_indent = value.trim_start();
                 let whitespace = &value[..value.len() - after_indent.len()];
                 let suffix = after_indent.find([';', '#']).map_or("", |pos| {
@@ -205,6 +243,8 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
+        } else if let Some((prefix, _)) = line.split_once('=') && prefix.trim() != key {
+            out.push(line.replacen(prefix.trim(), key, 1));
         } else {
             out.push(line.to_owned());
         }
@@ -344,4 +384,16 @@ mod tests {
         }
         assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
     }
+}
+
+#[test]
+fn bm2_f10_lod_alias_has_a_single_owner() {
+    let current = "[untested]\nlod_scale = 1\nobject_detail_distance = 2 ; F10\n";
+    assert_eq!(parse(current)["lod_scale"], "2");
+    let unchanged = rewrite("object_detail_distance = 2 ; F10", &Values::new()).unwrap();
+    assert!(unchanged.contains("lod_scale = 2 ; F10"));
+    let out = rewrite(current,&Values::from([("lod_scale".into(),"1.5".into())])).unwrap();
+    assert_eq!(parse(&out)["lod_scale"], "1.5");
+    assert_eq!(out.matches("lod_scale").count(),1);
+    assert!(out.contains("; F10") && !out.contains("object_detail_distance"));
 }

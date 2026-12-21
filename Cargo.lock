@@ -227,6 +227,7 @@ dependencies = [
  "larp-shader",
  "larp-tracy",
  "larp-ultrawide",
+ "larp-vk",
  "memchr",
  "mimalloc",
  "tracing",
@@ -374,6 +375,18 @@ name = "larp-ultrawide"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
+]
+
+[[package]]
+name = "larp-vk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "larp-formats",
+ "thiserror",
+ "tracing",
+ "windows-sys",
 ]
 
 [[package]]

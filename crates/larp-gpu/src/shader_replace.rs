@@ -324,22 +324,63 @@ fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
+// larp-amd 4.7.4 (b6f8949), issues 1131/1120/1150. These are
+// represented in emit/sites/table.rs. Keep the B580 default unchanged.
+// A file is one unit with its views and interface, including for retirement.
+const RAY_TRIAL: [&str; 7] = [
+    "0873f80dd84a3c5c", "32ed072b9f845048", "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b", "b58eb3ca6ee46427", "f22a76fcb967ee59",
+    "f607780aa8e502d0",
+];
+
+fn use_translation(name: &str, trial: bool) -> bool {
+    if retired(name) { return true; }
+    let Some((hash, suffix)) = name.split_once('.') else { return false };
+    trial && RAY_TRIAL.contains(&hash)
+        && matches!(suffix, "compute.dxil" | "compute.views" | "compute.interface")
+}
+
+#[test]
+fn vk04_ray_trial_is_exact_and_keeps_declarations_paired() {
+    for id in RAY_TRIAL {
+        for ext in ["dxil", "views", "interface"] {
+            let name = format!("{id}.compute.{ext}");
+            assert!(use_translation(&name, true));
+            assert!(!use_translation(&name, false));
+            assert!(!use_translation(&format!("{id}.pixel.{ext}"), true));
+            assert!(!use_translation(&format!("{name}.old"), true));
+        }
+    }
+    assert!(use_translation("adc5c689b0552cc2.mesh.views", false));
+    assert!(!use_translation("741447eb077ae6d3.compute.dxil", true));
+}
+
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
+    let trial = std::env::var("LARP_ARC_RAY_TRANSLATE").as_deref() == Ok("seven-v1")
+        && std::env::var("LARP_GRAPHICS_API").as_deref() == Ok("vulkan");
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    paths.retain(|path| {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if !use_translation(name, trial) { return true; }
+        if name.ends_with(".dxil") {
+            if retired(name) {
+                tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
+            } else {
+                tracing::info!(file = %path.display(), "VK04 RayQuery trial uses translation for {name}");
+            }
+        }
+        false
+    });
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
-            tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
-            continue;
-        }
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);

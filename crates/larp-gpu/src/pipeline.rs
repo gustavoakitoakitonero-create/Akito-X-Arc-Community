@@ -75,6 +75,12 @@ pub(crate) struct Shader {
 }
 
 impl Shader {
+    // Reuse the classification fixed at shader registration. A graphics PS
+    // may also have cull set, but must not be used as a compute producer.
+    pub(crate) fn arc_chain_compute(&self) -> bool {
+        self.stage == "compute" && self.cull
+    }
+
     /// Metadata only. Absence is expected for stripped containers.
     pub(crate) fn arc_point_name(&self) -> Option<&str> {
         crate::cullfirst::program_name(&self.container)
@@ -819,6 +825,43 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+// Never re-request a variant just to identify a missed mask.
+pub(crate) fn quad_miss(this: This) -> crate::list::IndirectDrop {
+    if !this.is_null() && let Some(q) = pipeline(this).quad.get() {
+        return make::indirect_miss(q);
+    }
+    crate::list::IndirectDrop::NoPipeline
+}
+
+pub(crate) mod misses;
+
+pub(crate) fn attributed_miss(this: This, kind: crate::draw::RequestKind) -> crate::list::IndirectDrop {
+    let reason = indirect_miss(this);
+    let key = (!this.is_null()).then(|| pipeline(this).host.key());
+    misses::record(key, kind, reason);
+    reason
+}
+
+// The existing signature log merges unrelated PSOs. Attribute the first
+// misses to guest keys without waiting for compilation or changing retention.
+pub(crate) fn execution_miss(this: This, kind: u32) -> crate::list::IndirectDrop {
+    let reason = attributed_miss(this, crate::draw::RequestKind::Indirect);
+    if !this.is_null() {
+        type Seen = std::collections::HashSet<([u8; 32], u32, crate::list::IndirectDrop)>;
+        static SEEN: std::sync::OnceLock<std::sync::Mutex<Seen>> = std::sync::OnceLock::new();
+        let p = pipeline(this);
+        if let Ok(key) = <[u8; 32]>::try_from(p.host.key().as_bytes())
+            && let Ok(mut seen) = SEEN.get_or_init(Default::default).try_lock()
+            && seen.len() < 128 && seen.insert((key, kind, reason))
+        {
+            drop(seen);
+            tracing::info!(guest_key = %p.host.key(), ?reason, kind, shaders = ?p.shaders,
+                frame = crate::queue::presented(), "Arc: first indirect PSO miss");
+        }
+    }
+    reason
+}
+
 pub(crate) fn indirect_miss(this: This) -> crate::list::IndirectDrop {
     if this.is_null() {
         return crate::list::IndirectDrop::NoPipeline;
@@ -1178,6 +1221,7 @@ pub(crate) fn cache_counts() -> (u64, u64) {
     (blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed))
 }
 mod created;
+mod early_mesh;
 pub mod prepare;
 mod exit_save;
 pub(crate) mod host;

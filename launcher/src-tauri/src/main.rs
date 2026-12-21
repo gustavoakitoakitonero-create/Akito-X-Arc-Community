@@ -2,11 +2,16 @@
 
 #[path = "../../../crates/larp-gpu/src/arc_adapter.rs"]
 mod arc_adapter;
+mod battlemage;
+#[cfg(windows)]
+mod bm4_background;
+mod console_profiles;
 mod bindings;
 mod config;
 mod hardware;
 mod pcsetup;
 mod process;
+mod qa;
 mod runtimes;
 mod settings;
 
@@ -85,20 +90,32 @@ struct Bootstrap {
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
     play_once: bool,
+    battlemage: bool,
+    bm2: bool,
 }
 
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
-    let (config, notice) = match Config::load(&state.base) {
+    let (mut config, notice) = match Config::load(&state.base) {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
+    // The portable release uses the adjacent, pinned executable.
+    if let Ok(exe) = std::env::current_exe() {
+        config.paths.larp_exe = exe.with_file_name("AkitoXArcCore.exe");
+    }
     Bootstrap {
-        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        app_version: if battlemage::integrated() {
+            env!("CARGO_PKG_VERSION").into()
+        } else {
+            format!("{} · {} · {}", env!("CARGO_PKG_VERSION"), qa::LABEL, qa::experiment_label())
+        },
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
+        battlemage: battlemage::paired(),
+        bm2: battlemage::integrated(),
         play_once: state.play_once.take() && notice.is_none(),
         notice,
     }
@@ -118,6 +135,21 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config.save(&state.base))
+}
+
+#[tauri::command]
+fn switch_console(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: console_profiles::Profile,
+    reset: bool,
+) -> Reply<console_profiles::Selection> {
+    let _op = state.operations.try_lock().map_err(|_| "Aguarde a instalação.".to_owned())?;
+    let _settings = state.settings_io.lock().unwrap();
+    if state.runner.busy() {
+        return Err("Encerre a partida antes de trocar de perfil.".to_owned());
+    }
+    reply(console_profiles::switch(&state.base, config, id, reset))
 }
 
 #[tauri::command]
@@ -173,13 +205,15 @@ fn start_process(
     config: Config,
     kind: process::Kind,
     changes: Values,
+    reference: Option<bool>,
+    original_step: Option<bool>,
 ) -> Reply<()> {
     let _operation = state
         .operations
         .try_lock()
         .map_err(|_| "Runtime installation is in progress".to_owned())?;
     let _settings = state.settings_io.lock().unwrap();
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    reply(state.runner.start(app, &state.base, config, kind, changes, reference.unwrap_or(false), original_step.unwrap_or(false)))
 }
 
 #[tauri::command]
@@ -331,6 +365,44 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
 #[used]
 static BUILD_ID: &str = concat!("AKITO-X-ARC-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
+fn initialize_public(base: &std::path::Path) -> anyhow::Result<()> {
+    if !base.join("launcher-config.json").exists() {
+        let mut initial = Config::initial(base);
+        let preset: serde_json::Value = serde_json::from_str(include_str!("../../src/battlemage.json"))?;
+        initial.launch = serde_json::from_value(preset["launch"].clone())?;
+        initial.paths.shader_replace.clear();
+        initial.paths.cache_dir = base.join("cache");
+        fs::create_dir_all(base)?;
+        let picture = settings::path(&initial.paths.data_dir);
+        if !picture.exists() {
+            let values: settings::Values = serde_json::from_value(preset["picture"].clone())?;
+            settings::save(&initial.paths.data_dir, &values)?;
+        }
+        initial.save(base)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn public_first_run_is_local_and_preserves_changes() {
+    let t = tempfile::tempdir().unwrap();
+    let base = t.path();
+    initialize_public(base).unwrap();
+    let c = Config::load(base).unwrap();
+    assert_eq!(c.paths.cache_dir, base.join("cache"));
+    assert_eq!(c.launch.console, "series-s");
+    assert_eq!(c.launch.resolution, "1920x1080");
+    assert!(!c.launch.async_compute);
+    assert_eq!(c.launch.rt, "hardware");
+    let values = settings::load(&c.paths.data_dir).unwrap();
+    assert_eq!(values["frame_generation"], "off");
+    assert_eq!(values["upscaler"], "xess");
+    let ini = settings::path(&c.paths.data_dir);
+    fs::write(&ini, "[picture]\nframe_rate = 40\n").unwrap();
+    initialize_public(base).unwrap();
+    assert_eq!(fs::read_to_string(&ini).unwrap(), "[picture]\nframe_rate = 40\n");
+}
+
 fn main() {
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
@@ -338,6 +410,9 @@ fn main() {
         .setup(|app| {
             // Akito X Arc keeps its state separate from VODKA portable installs.
             let base = app.path().app_config_dir()?;
+            // Public installs have no machine-specific profile, test account or external cache.
+            // Keep Community's data directory so a normal upgrade still finds local saves.
+            initialize_public(&base)?;
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
@@ -363,6 +438,7 @@ fn main() {
             hardware_info,
             check_path,
             save_config,
+            switch_console,
             load_settings,
             save_settings,
             load_bindings,

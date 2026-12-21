@@ -72,6 +72,16 @@ const pairChoices = (...values: string[]): [string, string][] => values.map(v =>
 
 export const launchFields: LaunchFieldMeta[] = [
   {
+    key: 'graphicsApi',
+    label: 'Graphics API',
+    description: 'DirectX 12 is the default native backend. Vulkan (Experimental) runs over Intel Arc Vulkan 1.4 with separate pipeline cache.',
+    control: 'segmented',
+    choices: [
+      ['dx12', 'DirectX 12'],
+      ['vulkan', 'Vulkan (Experimental)'],
+    ],
+  },
+  {
     key: 'console',
     label: 'Console Profile',
     description: 'Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.',
@@ -80,6 +90,13 @@ export const launchFields: LaunchFieldMeta[] = [
       ['series-s', 'Series S'],
       ['series-x', 'Series X'],
     ],
+  },
+  {
+    key: 'rt',
+    label: 'Ray tracing (RT)',
+    description: 'Hardware uses DXR for scene geometry. Off uses an empty scene for diagnostics.',
+    control: 'segmented',
+    choices: [['hardware', 'Hardware'], ['off', 'Empty scene']],
   },
   {
     key: 'perfOverlay',
@@ -400,6 +417,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 
 /** Player-facing primary Graphics tab fields (in clean player priority order). */
 export const graphicsTabFields: string[] = [
+  'graphicsApi',
   'console',
   'display_mode',
   'hdr',
@@ -408,6 +426,7 @@ export const graphicsTabFields: string[] = [
   'allowTearing',
   'vsync',
   'frame_rate',
+  'rt',
   'texture_detail',
   'gamma',
   'perfOverlay',
@@ -434,6 +453,8 @@ export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_de
 export const upscalingTabFields: string[] = [
   'upscaler',
   'upscaler_mode',
+  'frame_generation',
+  'frame_generator',
   'dlssPreset',
   'ray_reconstruction',
   'dlssInt8',

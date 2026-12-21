@@ -8,6 +8,8 @@ use std::{
 };
 use windows::Win32::Graphics::Direct3D12::*;
 pub(crate) mod rgb;
+#[cfg(test)]
+mod stripe_test;
 
 const REGIONS: usize = 5;
 const WIDTH: usize = 32;
@@ -131,6 +133,8 @@ pub(crate) struct Probe {
     buffer: ID3D12Resource,
     layout: Layout,
     upper: bool,
+    // A selected XeSS row replaces only footprint 3. No extra allocation.
+    stripe: Option<u32>,
 }
 
 impl Probe {
@@ -141,7 +145,7 @@ impl Probe {
         copy: &HostList,
         src: &ID3D12Resource,
         free: &mut Vec<ID3D12Resource>,
-        active: Option<[u32; 2]>,
+        active: Option<([u32; 2], u64)>,
     ) -> Option<Self> {
         // SAFETY: source is borrowed from a live, single-sample scene. Each
         // footprint fits one disjoint aligned row, including at width 4096.
@@ -159,7 +163,7 @@ impl Probe {
                 height: d.Height,
                 format: d.Format.0,
             };
-            if let Some([w,h]) = active {
+            if let Some(([w,h], _)) = active {
                 if w < WIDTH as u32 || h < 5 || w > layout.width || h > layout.height {
                     return None;
                 }
@@ -184,9 +188,13 @@ impl Probe {
             let stride = if wide { wide_stride() } else { STRIDE };
             let pitch = if wide { stride as u32 } else { 256 };
             let upper = wide && active.is_some() && upper_band();
+            let stripe = active
+                .filter(|(_, clock)| upper && rgb::stripe_window(*clock))
+                .and_then(|(size, _)| rgb::stripe_row(size));
             for i in 0..if wide { 3 + usize::from(upper) } else { REGIONS } {
                 let (left, top) = if wide {
-                    (0, wide_top(layout.height, i))
+                    let y = if i == 3 { stripe } else { None };
+                    (0, y.unwrap_or_else(|| wide_top(layout.height, i)))
                 } else {
                     let (x, y) = SPOTS[i];
                     ((layout.width - span) * x / 4, (layout.height - 1) * y / 4)
@@ -218,7 +226,7 @@ impl Probe {
                 copy.list
                     .CopyTextureRegion(&to, 0, 0, 0, &from, Some(&area));
             }
-            Some(Self { buffer, layout, upper })
+            Some(Self { buffer, layout, upper, stripe })
         }
     }
 
@@ -269,7 +277,11 @@ impl Probe {
                             let upper = std::slice::from_raw_parts(
                                 p.cast::<u8>().add(3 * wide_stride()), self.layout.width as usize * step,
                             );
-                            rgb::record(stage, clock, pair, self.layout, [upper]);
+                            if let Some(y) = self.stripe {
+                                rgb::record_stripe(stage, clock, pair, self.layout, y, upper);
+                            } else {
+                                rgb::record(stage, clock, pair, self.layout, [upper]);
+                            }
                         }
                     }
                     self.layout.bands(rows)

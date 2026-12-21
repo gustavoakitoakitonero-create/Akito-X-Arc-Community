@@ -12,7 +12,13 @@ use std::sync::{
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 pub(crate) mod field;
+pub(crate) mod direction;
+pub(crate) mod boundary;
 pub(crate) mod surface;
+pub(crate) mod spare;
+mod bridge;
+mod scan;
+pub(crate) mod alpha;
 
 // Full HD coordinates from the PNGs. Keep controls on both sides of the lower band.
 // No inversion of jitter or temporal filtering is implied by this nominal grid.
@@ -56,11 +62,26 @@ const DISTANCE: [(u32, u32); AT.len()] = [
     (1114, 572), // bicycle
 ];
 
+// One extra location in the dark component on the right in PID 9332.
+// The control remains (1605,484). Keep the bush and bicycle in slots 8/9.
+const STRIPE_9332: [(u32, u32); AT.len()] = {
+    let mut grid = DISTANCE;
+    grid[6] = (1881, 479);
+    grid
+};
+
 fn grid() -> [(u32, u32); AT.len()] {
     use crate::host::arc_args::visibility::{ProbeScene, probe_scene};
+    if bridge::v3() && crate::host::arc_args::mesh_input::stripe_9332() {
+        let mut v3 = STRIPE_9332;
+        v3[1] = (1003, 90); // (669,60) on the 720p grid of PID 2928
+        v3[2] = (118, 39); // (79,26) in the same recording
+        return v3;
+    }
     match probe_scene() {
         ProbeScene::Original => grid_for(false),
         ProbeScene::Motion3540 => grid_for(true),
+        ProbeScene::Distance14376 if crate::host::arc_args::mesh_input::stripe_9332() => STRIPE_9332,
         ProbeScene::Distance14376 => DISTANCE,
     }
 }
@@ -93,12 +114,12 @@ fn points(w: u64, h: u32) -> Option<[(u32, u32); AT.len()]> {
 }
 
 fn map_points(layout: [(u32, u32); AT.len()], w: u64, h: u32) -> Option<[(u32, u32); AT.len()]> {
-    if !matches!((w, h), (1280, 720) | (1920, 1080)) {
+    if !matches!((w, h), (1280, 720) | (1920, 1080) | (1120, 624)) {
         return None;
     }
     Some(layout.map(|(x, y)| (((2 * x + 1) * w as u32) / 3840, ((2 * y + 1) * h) / 2160)))
 }
-struct Reservation(usize);
+enum Reservation { Live(usize), Slot(u32) }
 impl Reservation {
     fn take(n: usize) -> Option<Self> {
         let limit =
@@ -108,16 +129,20 @@ impl Reservation {
             v.checked_add(charge).filter(|&t| t <= limit)
         })
         .ok()?;
-        Some(Self(charge))
+        Some(Self::Live(charge))
     }
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        USED.fetch_sub(self.0, Relaxed);
+        match *self {
+            Self::Live(bytes) => { USED.fetch_sub(bytes, Relaxed); }
+            Self::Slot(slot) => spare::retire(slot),
+        }
     }
 }
 
 struct Layout {
+    scan: Option<scan::Scan>,
     at: [(u32, u32); AT.len()],
     fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     bytes: usize,
@@ -130,6 +155,7 @@ fn layout(
     depth: bool,
     expand: bool,
 ) -> Option<Layout> {
+    if d.Width == 1120 && !bridge::v3() {return None;}
     let at = points(d.Width, d.Height)?;
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || d.SampleDesc.Count != 1
@@ -146,6 +172,7 @@ fn layout(
             _ => return None,
         };
         return Some(Layout {
+            scan: None,
             at,
             fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
@@ -197,6 +224,7 @@ fn layout(
         return None;
     }
     Some(Layout {
+        scan: None,
         at,
         fp,
         bytes: total as usize,
@@ -222,6 +250,7 @@ impl Plane {
         fmt: Option<i32>,
         depth: bool,
         draw: bool,
+        allow_spare: bool,
     ) -> Option<Self> {
         if id.is_null() || list.compute {
             return None;
@@ -250,16 +279,26 @@ impl Plane {
             return None;
         }
         let gpu = host::host()?;
-        let expand = !draw && !depth && field::on() && d.Width == 1280 && d.Height == 720;
+        let expand = !draw && !depth && field::on() && scan::Scan::new(d.Width,d.Height).is_some();
+        let compact = bridge::v3() && d.Format.0 == 34;
         let reserve_for = |full| {
-            let l = layout(&gpu.device, &d, depth, full)?;
+            let mut l = layout(&gpu.device, &d, depth, full)?;
+            if draw || compact { bridge::extend(&mut l, &d); }
             let charge = Reservation::take(l.bytes)?;
             let dest = gpu.read_back_buffer(Pool::Diagnostics, l.bytes as u64)?;
             Some((l, charge, dest))
         };
         // Keep the old samples if a full optional plane is too expensive.
-        let (layout, reserve, dest) =
-            reserve_for(expand).or_else(|| expand.then(|| reserve_for(false)).flatten())?;
+        let (layout, reserve, dest) = reserve_for(expand)
+            .or_else(|| expand.then(|| reserve_for(false)).flatten())
+            .or_else(|| {
+                if !allow_spare { return None; }
+                // Only reuse a validated, existing destination. Depth stays whole.
+                let mut l = layout(&gpu.device, &d, depth, false)?;
+                if compact { bridge::extend(&mut l, &d); }
+                let (charge, dest) = spare::take(l.bytes, depth, draw)?;
+                Some((l, charge, dest))
+            })?;
         let owner = crate::host::arc_args::point_owner(&tex);
         Some(Self {
             src: src.clone(),
@@ -329,6 +368,7 @@ impl Plane {
                     break;
                 }
             }
+            bridge::copy(self, list, second, &from);
         }
         if transition {
             barriers::record_textures(&list.list, &[back]);
@@ -392,14 +432,135 @@ impl Plane {
         }
     }
 }
+// QA.9 only. Offset 256 is past the first 1x1 footprint, before the
+// second 512-aligned point. Keep the existing 64 KiB reservation.
+const ARG_OFFSET: usize = 256;
+use host::arc_args::mesh_input::{EXTRA as PACK_BYTES, Probe as PackProbe};
+const PACK_OFFSET: usize = ARG_OFFSET + 16;
+const _: () = assert!(PACK_OFFSET + PACK_BYTES <= STEP && PACK_BYTES % 4 == 0);
+
+pub(crate) fn bridge_reserved() -> bool { spare::ready() }
+
+pub(crate) fn bridge_input_clock() -> Option<u64> {
+    if bridge::args_enabled() && burst_only() && host::arc_args::point_windows().is_empty() {
+        surface::recording()
+    } else {
+        None
+    }
+}
+
+fn copy_mesh_record(
+    plane: &Plane,
+    list: &HostList,
+    args: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    packed: Option<&PackProbe>,
+) -> Option<bool> {
+    let l = &plane.layout;
+    if list.compute || l.scan.is_none() || l.whole || l.bytes != 65536 || plane.format != 34
+        || l.fp.Footprint.RowPitch != 256 || l.fp.Footprint.Height != 1
+        || l.fp.Footprint.Width != 1 || l.fp.Footprint.Depth != 1
+        || !host::arc_args::valid(args, 12) || count.is_some_and(|c| !host::arc_args::valid(c, 4))
+    {
+        return None;
+    }
+    barriers::wait(list, barriers::Wait::CopyBefore);
+    // SAFETY: the same checked, retained buffers as the single unsplit
+    // DispatchMesh. The COPY_DEST has non-overlapping texture footprints.
+    unsafe {
+        list.list.CopyBufferRegion(&plane.dest, ARG_OFFSET as u64, args.0, args.1, 12);
+        if let Some((src, at)) = count {
+            list.list.CopyBufferRegion(&plane.dest, ARG_OFFSET as u64 + 12, src, at, 4);
+        }
+    }
+    if let Some(probe) = packed {
+        probe.copy(list, &plane.dest, PACK_OFFSET as u64);
+    }
+    barriers::wait(list, barriers::Wait::CopyAfter);
+    Some(count.is_some())
+}
+
+fn read_mesh_record(plane: &Plane, counted: bool) -> Option<([u32; 3], Option<u32>)> {
+    let range = D3D12_RANGE { Begin: ARG_OFFSET, End: ARG_OFFSET + if counted {16} else {12} };
+    let mut ptr = std::ptr::null_mut();
+    // SAFETY: called only on a recorded copy after fence completion.
+    // Never inspect the fourth word of an uncounted command.
+    unsafe {
+        plane.dest.Map(0, Some(&range), Some(&mut ptr)).ok()?;
+        let result = if ptr.is_null() { None } else {
+            let p = ptr.cast::<u8>().add(ARG_OFFSET).cast::<u32>();
+            Some((p.cast::<[u32; 3]>().read_unaligned(), counted.then(|| p.add(3).read_unaligned())))
+        };
+        plane.dest.Unmap(0, Some(&D3D12_RANGE::default()));
+        result
+    }
+}
+
+fn read_pack_detail(
+    plane: &Plane,
+    decode: impl FnOnce(&dyn Fn(usize) -> u32) -> Option<String>,
+) -> Option<String> {
+    let range = D3D12_RANGE { Begin: PACK_OFFSET, End: PACK_OFFSET + PACK_BYTES };
+    let mut ptr = std::ptr::null_mut();
+    // SAFETY: the probe is retained on this exact sample until the fence.
+    // The decoder skips unavailable words, even when a source was short.
+    unsafe {
+        plane.dest.Map(0, Some(&range), Some(&mut ptr)).ok()?;
+        let detail = if ptr.is_null() { None } else {
+            let p = ptr.cast::<u8>().add(PACK_OFFSET).cast::<u32>();
+            decode(&|i| {
+                assert!(i < PACK_BYTES / 4);
+                p.add(i).read_unaligned()
+            })
+        };
+        plane.dest.Unmap(0, Some(&D3D12_RANGE::default()));
+        detail
+    }
+}
+
 pub(crate) struct Sample {
+    packed: Option<Box<PackProbe>>,
+    mesh_counted: Option<bool>,
+    alpha: Option<alpha::Read>,
     source: Plane,
     window: u64,
     pair: u64,
-    label: String,
+    pub(crate) label: String,
     seq: usize,
 }
 impl Sample {
+    pub(crate) fn mesh_record(
+        &mut self,
+        list: &HostList,
+        args: (&ID3D12Resource, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        packed: Option<Box<PackProbe>>,
+        k: Option<u32>,
+        live: &crate::descriptor::stage::Live,
+    ) {
+        if self.pair == 0 && self.mesh_counted.is_none() && burst_only()
+            && bridge::args_enabled()
+        {
+            let mut packed = packed;
+            let reserved = matches!(self.source._reserve, Reservation::Slot(_));
+            let status = match packed.as_mut() {
+                Some(probe) => probe.bridge_state(list, self.window, k, reserved),
+                None if k == Some(0) => "unpacked",
+                None => "unavailable",
+            };
+            let copy = matches!(status, "live" | "reserved");
+            self.mesh_counted = copy_mesh_record(&self.source, list, args, count, packed.as_deref().filter(|_| copy));
+            if self.mesh_counted.is_some() {
+                self.label.push_str(&format!(" bridge_input={status}"));
+                if !matches!(status, "mismatch" | "unbound")
+                    && let Some(probe) = packed.as_ref()
+                {
+                    probe.motion_detail(&mut self.label, live);
+                }
+                self.packed = packed.filter(|_| copy);
+            }
+        }
+    }
     pub(crate) fn landed(&self, list: u64) {
         let s = &self.source;
         // SAFETY: the source is retained until this list is recycled.
@@ -413,10 +574,33 @@ impl Sample {
             tracing::warn!(list, seq = self.seq, "Arc point lost after");
             return;
         }
+        let mut detail = String::new();
+        if let Some(counted) = self.mesh_counted {
+            if let Some(([x,y,z], count)) = read_mesh_record(s, counted) {
+                if let Some(probe) = self.packed.as_deref() {
+                    if let Some(record) = read_pack_detail(s, |read| probe.bridge_detail(read)) {
+                        detail = record;
+                    } else {
+                        tracing::warn!(list, seq=self.seq, "Arc bridge packed input map failed");
+                    }
+                }
+                detail.push_str(&format!(" bridge_xyz={x},{y},{z} bridge_count={count:?}"));
+            } else {
+                tracing::warn!(list, seq=self.seq, "Arc bridge argument map failed");
+            }
+        }
         tracing::info!(window=self.window,list,seq=self.seq,pair=self.pair,owner=s.owner,format=s.format,
             width=shape.Width,height=shape.Height,footprint=s.layout.fp.Footprint.Format.0,
-            ?before,?after,label=%self.label,"Arc point landed");
-        if self.pair != 0 && field::on() {
+            ?before,?after,label=%format_args!("{}{}",self.label,detail),"Arc point landed");
+        bridge::landed(self, list);
+        if let Some(read)=&self.alpha {read.landed(list,self);}
+        if let Reservation::Slot(slot) = s._reserve {
+            field::reserved_depth(self, list);
+            tracing::info!(window=self.window, list, pair=self.pair, seq=self.seq, slot,
+                owner=s.owner, initial=s.initial, restored=s.initial,
+                copied=barriers::ACCESS_COPY_SOURCE, target=before[6], control=before[7],
+                "Arc stripe reserved read");
+        } else if self.pair != 0 && field::on() {
             field::landed(self, list);
         }
     }
@@ -425,6 +609,19 @@ impl Sample {
         list.observe_point(self);
     }
 }
+fn point_input(d: &crate::xess::Dispatch) -> bool {
+    enabled() && d.upscale == [1920, 1080]
+        && (d.render == [1280, 720] || (bridge::v3() && d.render == [1120, 624]))
+}
+
+fn point_window(t: &Ticket) -> bool {
+    super::late_target(t.clock, crate::host::arc_args::point_windows()) || surface::includes(t.clock)
+}
+
+pub(crate) fn bridge_camera_key(d: &crate::xess::Dispatch, t: &Ticket) -> Option<(u64, u64)> {
+    (bridge::v3() && (bridge::args_enabled() || resolve_probe()) && point_input(d) && point_window(t)).then_some((t.clock, t.pair))
+}
+
 pub(super) fn input(
     list: &HostList,
     d: &crate::xess::Dispatch,
@@ -433,15 +630,13 @@ pub(super) fn input(
     z: &ID3D12Resource,
     motion: &ID3D12Resource,
 ) {
-    if !enabled() || d.upscale != [1920, 1080] || d.render != [1280, 720] {
+    if !point_input(d) {
         return;
     }
     if field::on() {
         field::remember(d, motion, z);
     }
-    if !super::late_target(t.clock, crate::host::arc_args::point_windows())
-        && !surface::includes(t.clock)
-    {
+    if !point_window(t) {
         return;
     }
     tracing::info!(window=t.clock,pair=t.pair,list=list.id(),points=?grid(),render=?d.render,jitter=?d.jitter,
@@ -455,9 +650,12 @@ pub(super) fn input(
         inputs.rotate_left(1);
     }
     for (name, id, fmt, src) in inputs {
-        if let Some(source) = Plane::new(list, id, Some(src), Some(fmt), name == "depth", false) {
+        if let Some(source) = Plane::new(list, id, Some(src), Some(fmt), name == "depth", false, true) {
             source.copy(list, false);
             list.observe_point(Sample {
+                packed: None,
+                mesh_counted: None,
+                alpha:None,
                 source,
                 window: t.clock,
                 pair: t.pair,
@@ -468,7 +666,8 @@ pub(super) fn input(
             tracing::info!(
                 window = t.clock,
                 pair = t.pair,
-                name,
+                name, list=list.id(), used=USED.load(Relaxed),
+                budget=host::optional_copy_budget(crate::pipeline::avail_memory_headroom()),
                 "Arc point unavailable"
             );
         }
@@ -488,7 +687,92 @@ const PAIR_LIMIT: usize = 4;
 const GENERAL: usize = 96 - PAIR_LIMIT * MESH_PAIRS.len();
 const FIRST_EDGE: usize = 5 + MESH_PAIRS.len();
 const STARTS: usize = FIRST_EDGE + 3;
-const LANES: usize = STARTS + 1;
+const BLIT: usize = STARTS + 1;
+const LANES: usize = BLIT + 1;
+pub(crate) fn burst_only() -> bool { bridge::v3() && surface::on() }
+pub(crate) fn upper_enabled() -> bool { bridge::upper() && bridge::on() }
+
+// PID 2928, frames 9398/16999/17000. Heat haze was already sampled.
+// A separate DX12 probe adds one before/after pair per GBuffer resolve
+// variant in each capture phase. Only hashes observed with the motion UAV.
+const RESOLVE_MOTION: [&str; 8] = [
+    "1c8165626a581de4", "0ccc14877cbec21e", "a83a0864ccef9b67", "738350c1a01b713a",
+    "d240837d597ce9d1", "f7fecc64e2b98ed5", "0c0380d9ec648626", "54bcc8478432ba15",
+];
+fn motion_producer(hash: &str, resolve: bool) -> Option<usize> {
+    if hash == "731a39171b568298" { return Some(0); }
+    if !resolve { return None; }
+    RESOLVE_MOTION.iter().position(|&h| h == hash).map(|n| n + 1)
+}
+fn resolve_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ARC_BRIDGE_RESOLVE").as_deref() == Ok("tiled-v1")
+        && bridge::v3() && !host::on_vkd3d() && host::host().is_some_and(|gpu|gpu.is_arc_b580()))
+}
+
+#[test]
+fn vk04_dx10_motion_writer_lanes_are_disjoint() {
+    for enabled in [true,false] {
+        assert_eq!(motion_producer("731a39171b568298",enabled),Some(0));
+        assert_eq!(motion_producer("9b330a4c15bc3e97",enabled),None);
+        for (i,hash) in RESOLVE_MOTION.iter().enumerate() {
+            assert_eq!(motion_producer(hash,enabled),enabled.then_some(i+1));
+        }
+    }
+}
+// Use the exact bound
+// texture, only on a DIRECT list with known state. Do not walk guest tables.
+pub(crate) fn motion_dispatch(
+    list: &HostList,
+    p: &crate::pipeline::host::HostPipeline,
+    views: Option<&crate::host::arc_args::uav::Bindings>,
+    label: impl FnOnce(&mut String),
+) -> Option<Sample> {
+    let b = views?;
+    let Some(tex) = b.motion_tex.as_ref() else {
+        return direction::compute(list,p,b);
+    };
+    if list.compute || !p.compute || !upper_enabled() || tex.rest().is_some() {
+        return None;
+    }
+    let lane = p.stages.iter().find_map(|s| motion_producer(s.shader.hash.as_str(), resolve_probe()))?;
+    let owner = field::bound(tex)?;
+    let initial = list.layout_of_now(tex,0)?;
+    if initial != barriers::LAYOUT_UNORDERED_ACCESS || list.last_use(tex)? != 0x8 {
+        tracing::info!(list=list.id(), owner, initial, "Arc bridge UAV state unavailable");
+        return None;
+    }
+    // SAFETY: this dispatch retains the exact UAV, with no twin.
+    let d = unsafe { tex.texture.GetDesc() };
+    if !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {return None;}
+    let gpu=host::host()?;
+    let mut layout = layout(&gpu.device, &d, false, false)?;
+    bridge::extend(&mut layout, &d);
+    if layout.bytes != 65536 { return None; }
+    const STRIDE: usize = 1 + RESOLVE_MOTION.len();
+    const CAP: usize = (SLOTS + 3 * surface::MAX) * STRIDE;
+    static N: [AtomicUsize; CAP] = [const {AtomicUsize::new(0)}; CAP];
+    let clock=b.window;
+    let idx=if let Some(slot)=surface::slot(clock,1) {
+        SLOTS + 3*slot + surface::phase(slot,clock)?
+    } else {crate::host::arc_args::point_windows().binary_search(&clock).ok()?};
+    let count = N.get(idx * STRIDE + lane)?;
+    let limit = if lane == 0 { 2 } else { 1 };
+    if count.load(Relaxed) >= limit { return None; }
+    let (reserve,dest) = Reservation::take(layout.bytes)
+        .and_then(|r| Some((r,gpu.read_back_buffer(Pool::Diagnostics, layout.bytes as u64)?)))
+        // Preserve the dedicated emergency readbacks for the original probe.
+        .or_else(|| layout.scan.filter(|_| lane == 0).and_then(|_| spare::take(layout.bytes,false,true)))?;
+    count.fetch_update(Relaxed, Relaxed, |n| (n < limit).then_some(n + 1)).ok()?;
+    let source=Plane{src:tex.texture.clone(),dest,layout,initial,owner,format:34,_reserve:reserve};
+    let mut info=format!("motion_uav {} desc_seq={} writes={}",p.name,crate::descriptor::stage::seq(),list.texture_writes());
+    if lane != 0 { info.push_str(&format!(" resolve_tiled={}", lane - 1)); }
+    label(&mut info);
+    let seq=SEQ.fetch_add(1,Relaxed);
+    source.copy(list,false);
+    Some(Sample{packed:None,mesh_counted:None,alpha:None,source,window:clock,pair:0,label:info,seq})
+}
+
 const START_LIMIT: usize = 36;
 const REST: usize = GENERAL - 3 * PAIR_LIMIT - START_LIMIT;
 
@@ -569,6 +853,111 @@ fn arc_mesh_burst_budget() {
     }
 }
 
+// PID 19716, observed change of MV owner 1 between samples #1621 and
+// #1627. These are candidates, not a shader blacklist. In alternating
+// on-demand captures redistribute the existing mesh budget. The original
+// slots and the other bursts remain unchanged. No change to draw arguments.
+const REGION: [(&str, &str, usize, usize); 5] = [
+    ("41746154e1045330", "1b76a3859a228436", 22, 6),
+    ("16451b587a429a6b", "bb26fb1f5e4f2b64", 11, 1),
+    ("82585ef9bcdc4f9f", "794198ca2f7c9b67", 4, 1),
+    ("bad29c92addfa881", "26319e68357cef57", 8, 3),
+    ("3a087a87f2a2ad3c", "89069e131eabee03", 3, 1),
+];
+
+fn region_lane(ms: &str, ps: &str, n: Option<usize>, burst: usize, phase: usize) -> Option<(usize, usize)> {
+    let n = n?.checked_sub(1)?;
+    let (i, &(_, _, limit, step)) = REGION.iter().enumerate()
+        .find(|(_, (m, p, _, _))| *m == ms && *p == ps)?;
+    if phase > 2 || burst >= surface::MAX || burst % 2 != 0 { return None; }
+    let shift = 3 * (burst / 2) + phase;
+    if i == 4 {
+        // Only the first six ordinals of the boundary list are relevant.
+        if n >= 6 { return None; }
+    } else if n % step != shift % step { return None; }
+    Some((5 + i, limit))
+}
+
+#[test]
+fn arc_19716_isolated_motion_budget() {
+    let mut max_per_phase = 0;
+    for (i, &(ms, ps, cap, step)) in REGION.iter().enumerate() {
+        max_per_phase += cap;
+        assert_eq!(region_lane(ms, ps, Some(1), 0, 0), Some((5+i, cap)));
+        for n in 1..=if i==4 {6} else {32} {
+            let covered = [0,2].into_iter().flat_map(|b| (0..3).map(move |k| (b,k)))
+                .filter(|&(b,k)| region_lane(ms, ps, Some(n), b, k).is_some()).count();
+            assert_eq!(covered, 6/step);
+        }
+        for (n, b, k) in [(None,0,0),(Some(0),0,0),(Some(1),1,0),(Some(1),0,3),(Some(1),surface::MAX,0)] {
+            assert_eq!(region_lane(ms, ps, n, b, k),None);
+        }
+        assert_eq!(region_lane(ms, "other", Some(1), 0, 0),None);
+    }
+    assert_eq!(region_lane(REGION[4].0, REGION[4].1, Some(7), 0, 0),None);
+    // 48 geometry, one blit + one alpha input, at most two UAV copies.
+    assert_eq!(3*(max_per_phase+4),156);
+    assert!(5 + REGION.len() <= FIRST_EDGE);
+}
+
+// Alternate the two disjoint intervals without a second sample pool.
+// Slots 1 and 5 (one-based requests 2 and 6) use the common pairs at
+// 950..955, 1044..1046 and 1508..1514. Counts are per pair and phase,
+// across lists in recording order. A binding alone is not a writer.
+const EARLY_REGION: [(&str, &str, usize, usize); 4] = [
+    ("8f690b0f5dbbce02", "271a87c54ac648a5", 26, 4),
+    ("9bfc2a16c35cb95b", "6590393ed93ff071", 12, 3),
+    ("3ce15f2bd17b699c", "ef111e39488b7561", 5, 1),
+    ("7f7b42a21c8e68e3", "b5640b1075483a54", 5, 1),
+];
+
+fn early_shift(burst: usize, phase: usize) -> Option<usize> {
+    if burst >= surface::MAX || burst % 4 != 1 || phase >= 3 { return None; }
+    Some((burst / 4) * 3 + phase)
+}
+
+fn early_lane(ms: &str, ps: &str, shift: usize, counts: &[AtomicUsize; 4])
+    -> Option<(usize, usize, usize)>
+{
+    let (i, &(_, _, cap, stride)) = EARLY_REGION.iter().enumerate()
+        .find(|(_, (m, p, _, _))| *m == ms && *p == ps)?;
+    let n = counts[i].fetch_add(1, Relaxed);
+    if n % stride != shift % stride { return None; }
+    Some((5 + i, cap, n))
+}
+
+#[test]
+fn arc_19716_early_interval_coverage() {
+    assert_eq!(early_shift(0, 0), None);
+    assert_eq!(early_shift(1, 3), None);
+    assert_eq!(early_shift(9, 1), None);
+    assert_eq!(EARLY_REGION.iter().map(|e| e.2).sum::<usize>(), 48);
+    for (i, &(ms, ps, cap, stride)) in EARLY_REGION.iter().enumerate() {
+        let mut seen=vec![false;cap*stride];
+        for b in 0..surface::MAX {
+            for phase in 0..3 {
+                let Some(shift)=early_shift(b,phase) else {
+                    assert!(b!=1 && b!=5);
+                    continue;
+                };
+                let counts=[const { AtomicUsize::new(0) };4];
+                assert_eq!(early_lane(ms, "other", shift, &counts),None);
+                assert_eq!(region_lane(ms, ps, Some(1), b, phase), None);
+                let mut kept=0;
+                for (n, item) in seen.iter_mut().enumerate() {
+                    if let Some(actual)=early_lane(ms, ps, shift, &counts) {
+                        assert_eq!(actual, (5+i,cap,n));
+                        *item=true;
+                        kept+=1;
+                    }
+                }
+                assert_eq!(kept,cap);
+            }
+        }
+        assert!(seen.iter().all(|v| *v));
+    }
+}
+
 pub(crate) fn draw(
     list: &HostList,
     pipeline: This,
@@ -610,6 +999,12 @@ pub(crate) fn draw(
     if p.compute {
         return None;
     }
+    if field::on() {
+        direction::record(list, &p, clock, kind);
+        if let Some(sample) = direction::pixel(list, &p, clock, targets) {
+            return Some(sample);
+        }
+    }
     let target = if field::on() {
         field::graphics(list, &p, clock, kind, targets, depth)?
     } else {
@@ -626,6 +1021,8 @@ pub(crate) fn draw(
     } else {
         (None, None)
     };
+    let dx11 = ordinal.and_then(|n|boundary::visit(list,&p,clock,target,depth,n));
+    if dx11==Some(false) {return None;}
     let watched = p.stages.iter().any(|s| {
         crate::pipeline::arc_trace::watched(&s.shader.hash)
             || matches!(
@@ -643,7 +1040,9 @@ pub(crate) fn draw(
     if mode == 3 {
         reservation = boundary_lane(edge, reservation, ordinal);
     }
-    let (lane, limit) = if let Some(slot) = reservation {
+    let focused = mode == 3 && upper_enabled();
+    let blit = focused && hash("vertex") == "e2d6ef45c2cec159" && hash("pixel") == "00ae3e9b98a0ae26";
+    let (lane, limit) = if blit { (BLIT, 3) } else if let Some(slot) = reservation {
         slot
     } else if watched {
         (0, 24)
@@ -654,12 +1053,29 @@ pub(crate) fn draw(
     } else {
         (3, 12)
     };
+    // Take blit, alpha source and UAV samples out of REST, charging every readback.
     let limit = burst_allowance(limit, phase);
+    let limit = if focused && lane==4 {limit.saturating_sub(if phase.is_some(){4}else{8})} else {limit};
+    static EARLY_COUNTS: [[AtomicUsize; 4]; TOTAL] =
+        [const { [const { AtomicUsize::new(0) }; 4] }; TOTAL];
+    let burst = idx.checked_sub(SLOTS).map(|i| i / 3);
+    let early = burst.zip(phase).and_then(|(b,k)| early_shift(b,k));
+    let region = dx11.is_none() && focused && phase.is_some() && burst.is_some_and(|b| b % 2 == 0 || early.is_some());
+    let mut pair_index = None;
+    let (lane, limit) = if region && !blit {
+        if let Some(shift) = early {
+            let (lane, cap, pos) = early_lane(ms, ps, shift, &EARLY_COUNTS[idx])?;
+            pair_index = Some(pos);
+            (lane, cap)
+        } else {
+            region_lane(ms, ps, ordinal, burst?, phase?)?
+        }
+    } else { (lane, limit) };
     let counter = &COUNTS[idx][lane];
-    if counter.load(Relaxed) > limit {
+    if dx11.is_none() && counter.load(Relaxed) > limit {
         return None;
     }
-    let Some(source) = Plane::new(list, target as This, None, None, false, true) else {
+    let Some(source) = Plane::new(list, target as This, None, None, false, true, true) else {
         if lane >= 5 {
             static MISSED: [[AtomicUsize; LANES - 5]; TOTAL] =
                 [const { [const { AtomicUsize::new(0) }; LANES - 5] }; TOTAL];
@@ -669,14 +1085,26 @@ pub(crate) fn draw(
         }
         return None;
     };
-    let n = counter.fetch_add(1, Relaxed);
-    if n >= limit {
+    let n = if dx11.is_some() {0} else {counter.fetch_add(1, Relaxed)};
+    if dx11.is_none() && n >= limit {
         if n == limit {
             tracing::info!(window = clock, lane, limit, "Arc point partial coverage");
         }
         return None;
     }
     let mut label = format!("{kind} {}", p.name);
+    if dx11.is_some() { label.push_str(" dx11_focus=1"); }
+    if burst_only() {
+        use std::fmt::Write;
+        let _ = write!(label, " z_owner={}", field::depth_owner(depth).unwrap_or(0));
+    }
+    if region && !blit {
+        label.push_str(" arc_region=19716");
+        if let Some(pos) = pair_index {
+            use std::fmt::Write;
+            let _ = write!(label, " interval=early pair_index={pos}");
+        }
+    }
     if let Some(n) = ordinal {
         use std::fmt::Write;
         let _ = write!(label, " mv_draw={n}");
@@ -703,12 +1131,29 @@ pub(crate) fn draw(
     let seq = SEQ.fetch_add(1, Relaxed);
     source.copy(list, false);
     Some(Sample {
+        packed: None,
+        mesh_counted: None,
+        alpha:None,
         source,
         window: clock,
         pair: 0,
         label,
         seq,
     })
+}
+
+#[test]
+fn arc_stripe_points_inside_both_regions() {
+    assert_eq!(&STRIPE_9332[..6], &DISTANCE[..6]);
+    assert_eq!(&STRIPE_9332[7..], &DISTANCE[7..]);
+    let cells = map_points(STRIPE_9332, 1280, 720).unwrap();
+    let balanced = map_points(STRIPE_9332, 1120, 624).unwrap();
+    assert_eq!(balanced[6], (1097,277));
+    assert_eq!(balanced[7], (936,279));
+    assert_eq!(cells[6], (1254, 319));
+    assert_eq!(cells[7], (1070, 323));
+    assert_eq!(cells.iter().collect::<std::collections::HashSet<_>>().len(), AT.len());
+    assert_eq!(map_points(STRIPE_9332, 1920, 1080), Some(STRIPE_9332));
 }
 
 #[test]
@@ -735,7 +1180,7 @@ fn arc_points_reprojection_matches_captured_motion_cells() {
 
 #[test]
 fn arc_points_nominal_are_inside_selected_texels() {
-    let grid = points(1280, 720).unwrap();
+    let grid = map_points(AT, 1280, 720).unwrap();
     assert_eq!(grid[0], (667, 539));
     assert_eq!(grid[1], (667, 619));
     assert_eq!(grid[2], (771, 198));
@@ -749,9 +1194,32 @@ fn arc_points_nominal_are_inside_selected_texels() {
 #[ignore = "requires an idle B580 and the DX12 debug layer"]
 fn arc_b580_point_planes() {
     use windows::Win32::Graphics::Dxgi::Common::*;
+    // Independent expected coordinates. Test the transient region itself and
+    // require the nine remaining points, including the control, to stay zero.
+    for &(width,height) in if bridge::v3() { &[(1280usize,720usize),(1120,624)][..] } else { &[(1280,720)][..] } {
+    let (lane, tx, ty) = match grid() {
+        _ if bridge::v3() && width==1120 => (6,1097,277),
+        _ if bridge::v3() => (6,1254,319),
+        STRIPE_9332 => (6, 1254u32, 319u32),
+        DISTANCE => (0, 567, 99),
+        _ => (0, 667, 539),
+    };
+    let selected = points(width as u64, height as u32).unwrap();
+    let [invalid, upper, marker] = if width==1120 {[(601u32,169u32),(69,22),(584,89)]}
+        else {[(687,195),(79,26),(667,103)]};
+    if bridge::v3() {
+        assert_eq!(selected[1],if width==1120 {(585,52)} else {(669,60)});
+        assert_eq!(selected[2],upper);
+    }
+    assert_eq!(selected[lane], (tx, ty));
+    assert!(!selected.contains(&(687, 195)));
     use windows::core::Interface;
     let gpu = host::host().unwrap();
     assert!(gpu.is_arc_b580());
+    if bridge::v3() && !host::on_vkd3d() && (bridge::args_enabled() || resolve_probe()) {
+        assert!(direction::enabled());
+        println!("DX10 native camera args={} resolve={}", bridge::args_enabled(), resolve_probe());
+    }
     let old = host::TEST_VALIDATION_MESSAGES.load(Relaxed);
     let props = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -776,8 +1244,8 @@ fn arc_b580_point_planes() {
         };
         let d = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 1280,
-            Height: 720,
+            Width: width as u64,
+            Height: height as u32,
             MipLevels: 1,
             DepthOrArraySize: 1,
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -826,16 +1294,23 @@ fn arc_b580_point_planes() {
             .unwrap();
             let src = resource.unwrap();
             let shape = src.GetDesc();
-            let lay = layout(&gpu.device, &shape, depth, false).unwrap();
+            let mut lay = layout(&gpu.device, &shape, depth, false).unwrap();
+            let strips = fmt.0 == 34 && bridge::on();
+            if strips { bridge::extend(&mut lay, &shape); }
             let n = lay.bytes;
-            let dest = gpu.read_back_buffer(Pool::Diagnostics, n as u64).unwrap();
+            spare::prepare(gpu);
+            let (charge, dest) = if (!strips || bridge::v3()) && std::env::var("LARP_ARC_STRIPE_POOL").as_deref() == Ok("bounded-v1") {
+                spare::take(n,depth,!depth).unwrap()
+            } else {
+                (Reservation::take(n).unwrap(),gpu.read_back_buffer(Pool::Diagnostics, n as u64).unwrap())
+            };
             let (poison, addr) = gpu.upload_buffer(Pool::Diagnostics, n as u64).unwrap();
             assert!(!addr.is_null());
             addr.cast::<u8>().write_bytes(0xa5, n);
             let sample = Plane {
                 src,
                 dest,
-                _reserve: Reservation::take(n).unwrap(),
+                _reserve: charge,
                 layout: lay,
                 owner: 0,
                 format: fmt.0,
@@ -885,8 +1360,15 @@ fn arc_b580_point_planes() {
                 assert_eq!(depth_view.read(false).unwrap(), [bits; AT.len()]);
                 assert!(depth_view.read(true).is_none());
                 let mut raw = Vec::new();
-                assert_eq!(field::write(&depth_view, &mut raw).unwrap(), 1280 * 720 * 4);
+                assert_eq!(field::write(&depth_view, &mut raw).unwrap(), width * height * 4);
                 assert!(raw.chunks_exact(4).all(|x| x == 0.625f32.to_le_bytes()));
+                if bridge::v3() {
+                    let mut rows = Vec::new();
+                    assert_eq!(field::write_region(&depth_view, &mut rows, true).unwrap(), 4 * scan::Scan::WORDS);
+                    assert_eq!(rows.len(), 4 * scan::Scan::WORDS);
+                    assert!(rows.chunks_exact(4).all(|v| v == 0.625f32.to_le_bytes()));
+                    println!("Bridge9398 B580 verified 6912 depth texels at {width}x{height}");
+                }
                 println!(
                     "depth plane=0 src={} stride={} format={} depth=0.625 x10",
                     fmt.0, depth_view.layout.stride, depth_view.layout.fp.Footprint.Format.0
@@ -896,6 +1378,41 @@ fn arc_b580_point_planes() {
                 dev.CreateRenderTargetView(&sample.src, None, slot);
                 list.list.ClearRenderTargetView(slot, &[0.0; 4], None);
                 sample.copy(&list, false);
+                let mesh_test = if sample.layout.scan.is_some() {
+                    let (arguments, addr) = gpu.upload_buffer(Pool::Diagnostics, 512).unwrap();
+                    assert!(!addr.is_null());
+                    let counted = width == 1280;
+                    addr.cast::<[u32;4]>().write_unaligned([137, 1, 1, 0]);
+                    let count = counted.then_some((&arguments, 12));
+                    assert_eq!(copy_mesh_record(&sample,&list,(&arguments,0),count,None),Some(counted));
+                    assert!(copy_mesh_record(&sample,&list,(&arguments,2),None,None).is_none());
+                    // Simulated SRV input with two 16-byte headers and a separate
+                    // visibility word. Neither copy can overwrite XYZ or a texel.
+                    let mut values = [0u32; 25];
+                    values[0] = 9;
+                    values[3] = 0x83;
+                    values[7] = 0x3fff;
+                    values[24] = (137 << 15) | 6;
+                    // A strict subrange with a nonzero FirstElement and a 4/12 byte
+                    // raw alignment shift. Keep the expected offset independent.
+                    let (d, at) = if counted {
+                        ([39,1,0,0,5,0,8,0,1], 20usize)
+                    } else {
+                        ([0,1,0,0,7,0,8,4,0], 28usize)
+                    };
+                    addr.cast::<u8>().add(at).cast::<[u32;25]>().write_unaligned(values);
+                    let span = host::arc_args::mesh_input::staged_span;
+                    let (src, n) = span(&d, (at as u64,32), (0,512)).unwrap();
+                    let (word, len) = span(&[39,1,0,0,(at as u32+96)/4,0,1,0,1],
+                                           (at as u64+96,4), (0,512)).unwrap();
+                    assert_eq!((src,n,word,len), (at as u64,32,at as u64+96,4));
+                    barriers::wait(&list, barriers::Wait::CopyBefore);
+                    list.list.CopyBufferRegion(&sample.dest, PACK_OFFSET as u64, &arguments, src, n);
+                    list.list.CopyBufferRegion(&sample.dest, PACK_OFFSET as u64 + 96, &arguments, word, len);
+                    barriers::wait(&list, barriers::Wait::CopyAfter);
+                    list.hold(Box::new(arguments));
+                    Some(counted)
+                } else { None };
                 // Upload a single, deterministic raw texel. Keep all other texels at
                 // the optimized clear value and poison the entire readback first.
                 let (upload, at) = gpu.upload_buffer(Pool::Diagnostics, 512).unwrap();
@@ -922,7 +1439,7 @@ fn arc_b580_point_planes() {
                     barriers::ACCESS_COPY_DEST,
                 );
                 barriers::record_textures(&list.list, &[a]);
-                list.list.CopyTextureRegion(&to, 667, 539, 0, &from, None);
+                list.list.CopyTextureRegion(&to, tx, ty, 0, &from, None);
                 if fmt.0 == 34 {
                     let (extra, p) = gpu.upload_buffer(Pool::Diagnostics, 512).unwrap();
                     assert!(!p.is_null());
@@ -934,8 +1451,25 @@ fn arc_b580_point_planes() {
                             PlacedFootprint: sample.layout.fp,
                         },
                     };
-                    list.list.CopyTextureRegion(&to, 687, 195, 0, &from2, None);
+                    list.list.CopyTextureRegion(&to, invalid.0, invalid.1, 0, &from2, None);
+                    if strips && bridge::upper() {
+                        list.list.CopyTextureRegion(&to, upper.0, upper.1, 0, &from2, None);
+                    }
                     list.hold(Box::new(extra));
+                    if strips {
+                        let (stamp, q) = gpu.upload_buffer(Pool::Diagnostics, 512).unwrap();
+                        assert!(!q.is_null());
+                        q.cast::<u32>().write_unaligned(0xbd4c6956);
+                        let from3 = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&stamp),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: sample.layout.fp,
+                            },
+                        };
+                        list.list.CopyTextureRegion(&to, marker.0, marker.1, 0, &from3, None);
+                        list.hold(Box::new(stamp));
+                    }
                 }
                 barriers::record_textures(&list.list, &[b]);
                 sample.copy(&list, true);
@@ -958,29 +1492,55 @@ fn arc_b580_point_planes() {
                 };
                 list.close();
                 gpu.execute(&[&list]);
+                if let Some(counted) = mesh_test {
+                    assert_eq!(read_mesh_record(&sample,counted),Some(([137,1,1],counted.then_some(0))));
+                    let packet = read_pack_detail(&sample, |read|
+                        host::arc_args::mesh_input::bridge_packet(0x5800_0003, Some(32), true, read));
+                    assert_eq!(packet.as_deref(), Some(" bridge_pack=58000003:9:00833fff:00448006"));
+                    println!("Bridge9398 B580 verified packed readback at {width}x{height} subrange={}", if counted {20} else {28});
+                    println!("Bridge9398 B580 verified indirect record counted={counted} at {width}x{height}");
+                }
                 let a = sample.read(false).unwrap();
                 let b = sample.read(true).unwrap();
                 assert_eq!(a, [0; AT.len()]);
-                assert_eq!(b[0], bits);
-                assert_eq!(&b[1..], &a[1..]);
+                let mut expected = [0; AT.len()];
+                expected[lane] = bits;
+                if strips && bridge::v3() {expected[2]=0xfe00fe00;}
+                assert_eq!(b, expected);
+                if strips {
+                    bridge::inspect(&sample, |a, b| {
+                        let size = if bridge::upper() {6912} else {6400};
+                        assert_eq!((a.len(), b.len()), (size, size));
+                        let at = |row:usize, x:u32| sample.layout.scan.map_or(row.min(5)*1280 + x as usize,|s|s.index(row,x));
+                        if bridge::upper() { assert_eq!(b[at(6,79)], 0xfe00fe00); }
+                        assert!(a.iter().all(|v| *v == 0));
+                        assert_eq!(b[at(1,667)], 0xbd4c6956);
+                        assert_eq!(b[at(2,687)], 0xfe00fe00);
+                        assert_eq!(b[at(4,1254)], bits as u32);
+                        assert_eq!(b.iter().filter(|x| **x != 0).count(), 3 + usize::from(bridge::upper()));
+                        println!("Bridge9398 B580 verified {size}+{size} cells, NaN and incident");
+                    }).unwrap();
+                }
                 if let Some(full) = whole {
                     assert_eq!(full.read(false).unwrap(), b);
                     let mut raw = Vec::new();
                     let stride = full.layout.stride;
-                    assert_eq!(field::write(&full, &mut raw).unwrap(), 1280 * 720 * stride);
+                    assert_eq!(field::write(&full, &mut raw).unwrap(), width * height * stride);
                     for (index, t) in raw.chunks_exact(stride).enumerate() {
-                        let expected: u64 = match (index % 1280, index / 1280) {
-                            (667, 539) => bits,
-                            (687, 195) if fmt.0 == 34 => 0xfe00fe00,
+                        let expected: u64 = match ((index % width) as u32, (index / width) as u32) {
+                            xy if xy == (tx,ty) => bits,
+                            xy if xy==invalid && fmt.0 == 34 => 0xfe00fe00,
+                            xy if xy==upper && strips && bridge::upper() => 0xfe00fe00,
+                            xy if xy==marker && strips => 0xbd4c6956,
                             _ => 0,
                         };
                         assert_eq!(t, &expected.to_le_bytes()[..stride], "texel {index}");
                     }
-                    println!("full plane={} verified {} texels", fmt.0, 1280 * 720);
+                    println!("full plane={} verified {} texels", fmt.0, width * height);
                 }
                 println!(
-                    "src={} changed = (667,539), raw={:x}, 9 controls unchanged",
-                    fmt.0, b[0]
+                    "src={} changed = ({tx},{ty}), raw={:x}, 9 controls unchanged",
+                    fmt.0, b[lane]
                 );
                 list.release();
             }
@@ -988,5 +1548,6 @@ fn arc_b580_point_planes() {
         assert!(gpu.log_messages().is_none());
         assert_eq!(host::TEST_VALIDATION_MESSAGES.load(Relaxed), old);
     }
-    assert_eq!(USED.load(Relaxed), 0);
+    spare::assert_idle();
+    }
 }

@@ -15,8 +15,9 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-/// Arc DX12 always presents base frames. No runtime or environment override.
-pub(crate) const BASE_FRAMES_ONLY: bool = true;
+/// Frame Generation is OFF by default and excluded from all base-FPS benchmarks;
+/// users may opt in explicitly through the launcher (`frame_generation` / `frame_generator`).
+pub(crate) const BASE_FRAMES_ONLY: bool = false;
 mod arc_adapter;
 pub mod arc_bench;
 mod submitzones;
@@ -95,6 +96,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
+pub use host::set_frame_report_hooks;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

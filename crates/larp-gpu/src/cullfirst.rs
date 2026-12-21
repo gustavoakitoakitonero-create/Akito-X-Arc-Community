@@ -56,10 +56,69 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || n == "CS_Visibility"
 }
 
+// ArcVI 806dd0b, second hypothesis. Keep the production chain intact.
+fn producer(name: &str) -> bool {
+    matches!(bare(name), "CS_PackInstances" | "CS_CountVisibleMeshlets" | "CS_CountVisibleMeshletsBatchCS")
+}
+
+fn extended_chain() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_ARC_ORDER_CULL").as_deref() == Ok("chain-v2")
+            && std::env::var("LARP_GRAPHICS_API").as_deref() == Ok("vulkan")
+            && crate::host::initialized_arc_b580() == Some(true) && crate::host::on_vkd3d()
+    })
+}
+
+#[test]
+fn vk04_exact_producers_do_not_widen_the_default_chain() {
+    for name in ["CS_PackInstances_746b0f3e", "g:CS_CountVisibleMeshlets_abf70e66",
+                 "CS_CountVisibleMeshletsBatchCS_abf70e66"] {
+        assert!(producer(name));
+        assert!(!in_chain(name));
+    }
+    assert!(in_chain("CS_InitDepthPyramidWithCpuOcclusion3x3_e4231698"));
+    assert!(in_chain("CS_Visibility_7226f52c"));
+    assert!(!producer("CS_CountVisibleMeshletsExtra"));
+    assert!(!producer("PS_PackInstances"));
+}
+
 /// Whether a `stage` shader with `container` is part of the culling chain
 /// (compute and pixel programs only, as DILIH).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
-    matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
+    matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(|name| {
+        in_chain(name) || (stage == "compute" && producer(name) && extended_chain())
+    })
+}
+
+// Local A/B inspired by lezmox, ArcVI/larp-on-arc 806dd0b391ea.
+// https://git.gtahub.st/ArcVI/larp-on-arc/commit/806dd0b391eafb770b572ae443d87a3e1aa1046b
+// A full barrier on the recording queue is not a cross-queue fence.
+// Only surround the title's compute work. Do not wait on the CPU.
+pub(crate) fn arc_order(p: &crate::pipeline::host::HostPipeline) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !p.compute || !*ON.get_or_init(|| {
+        (std::env::var("LARP_ARC_ORDER_CULL").as_deref() == Ok("chain-v1") || extended_chain())
+            && crate::host::initialized_arc_b580() == Some(true)
+            && on()
+    }) {
+        return false;
+    }
+    p.stages.first().is_some_and(|s| s.shader.arc_chain_compute())
+}
+
+pub(crate) fn ordered(list: &crate::host::HostList, enabled: bool, indirect: bool, after: bool) {
+    if enabled {
+        crate::barriers::sync_wait(list);
+        if after {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static COUNT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+            let count = COUNT[usize::from(indirect)].fetch_add(1, Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                tracing::info!(list=list.id(), cq=list.compute, indirect, count, "Arc ordered culling dispatch");
+            }
+        }
+    }
 }
 
 /// `LARP_CULL_FIRST` (on by default).

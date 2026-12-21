@@ -73,7 +73,6 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -377,7 +376,7 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    make_from(device, &split_mode().source())
 }
 
 /// The clamp compiled from `source`.
@@ -493,29 +492,135 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
-/// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// The most groups in one dispatch dimension (`65_535`).
 pub(crate) const PART: u32 = 65_535;
+/// The stride of the clamped dispatch records (`12` bytes).
 pub(crate) const PART_BYTES: u64 = 12;
+
+/// Adapted from LarpCity #219 (`cb9f97dc0`) / VODKA / LarpCeption (GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitMode {
+    Wine,
+    Native,
+    Extended,
+}
+
+const PARTS_SETTING: &str = "LARP_INDIRECT_PARTS";
+
+fn split_mode() -> SplitMode {
+    static MODE: std::sync::OnceLock<SplitMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        SplitMode::select(crate::host::on_wine(), std::env::var_os(PARTS_SETTING).as_deref())
+    })
+}
+
+impl SplitMode {
+    fn select(on_wine: bool, value: Option<&std::ffi::OsStr>) -> Self {
+        if on_wine {
+            Self::Wine
+        } else if value.and_then(|v| v.to_str()).map(str::trim) == Some("6") {
+            Self::Extended
+        } else {
+            Self::Native
+        }
+    }
+
+    fn capacity(self) -> u32 {
+        match self {
+            Self::Wine | Self::Native => 4,
+            Self::Extended => 6,
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        u64::from(self.capacity()) * PART_BYTES
+    }
+
+    fn source(self) -> String {
+        format!("static const uint SPLIT = {};\n{SOURCE}", self.capacity())
+    }
+
+    fn plan(self, hash: &str, (width, height): (u32, u32)) -> Option<SplitPlan> {
+        let i = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+        let mut plan = SplitPlan { mode: self, unconditional: self.capacity() };
+        if self == Self::Wine || !(1..=5120).contains(&width) || !(1..=2160).contains(&height) {
+            return Some(plan);
+        }
+        let groups = match OVER[i].1 {
+            Grid::Content => return Some(plan),
+            Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
+            Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
+        };
+        plan.unconditional = groups.div_ceil(PART).min(self.capacity());
+        Some(plan)
+    }
+}
+
+/// The clamp's capacity and the prefix executed without a count buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SplitPlan {
+    mode: SplitMode,
+    unconditional: u32,
+}
+
+/// None for a program executed as made. On native D3D12 (Intel Arc B580),
+/// tail parts past the expected output grid use their own clamped X word as
+/// `pCountBuffer` (`MaxCommandCount = 1`) so empty tails are skipped by the GPU.
+pub(crate) fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
+    split_mode().plan(hash, output)
+}
+
+struct SplitRecord {
+    base: u32,
+    at: u64,
+    count_at: Option<u64>,
+}
+
+fn split_records(at: u64, plan: SplitPlan) -> impl Iterator<Item = SplitRecord> {
+    (0..plan.mode.capacity()).map(move |part| {
+        let at = at + u64::from(part) * PART_BYTES;
+        SplitRecord { base: part * PART, at, count_at: (part >= plan.unconditional).then_some(at) }
+    })
+}
+
+/// Dispatches the clamped parts and restores the group base to zero.
+///
+/// # Safety
+/// The list must be open with a compute pipeline whose group base is at
+/// `(param, dword)`. The dispatch signature and the records from `bound_split`
+/// with the same plan must outlive execution.
+pub(crate) unsafe fn execute_split(
+    list: &HostList,
+    signature: &ID3D12CommandSignature,
+    (buffer, at): (&ID3D12Resource, u64),
+    (param, dword): (u32, u32),
+    plan: SplitPlan,
+) {
+    // SAFETY: the caller supplies the live pipeline and scratch range. Each
+    // count, when present, is the first word (X) of the same dispatch record.
+    unsafe {
+        for part in split_records(at, plan) {
+            list.list.SetComputeRoot32BitConstant(param, part.base, dword);
+            let count = part.count_at.map(|_| buffer);
+            list.list.ExecuteIndirect(signature, 1, buffer, part.at, count, part.count_at.unwrap_or(0));
+        }
+        list.list.SetComputeRoot32BitConstant(param, 0, dword);
+    }
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
-/// records follow each
-/// other in the scratch buffer, of which the first has the first [`PART`]
-/// groups in x and the next the ones after (empty if there are none). The
-/// console runs 115,200 groups in one dispatch (the title's final
-/// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
-/// to what the host runs, the tiles at the bottom of the screen kept what
-/// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
-    let spec = (2, 12, 1);
+/// device-local scratch buffer ([`record_clamp_at`]).
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    plan: SplitPlan,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (2, PART_BYTES as u32, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
-    let (dst, at) = list.indirect_slot(bytes)?;
+    let (dst, at) = list.indirect_slot(plan.mode.bytes())?;
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
@@ -570,6 +675,7 @@ pub(crate) fn expand_rect_draw(
 /// or below [`PART`] groups in x at every render size the layer gives (at
 /// most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing read
 /// says it can pass them.
+#[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bound {
     /// The CPU writes the count and caps it: the batch cull's blocks
@@ -587,26 +693,35 @@ pub(crate) enum Bound {
     Unread = 3,
 }
 
-/// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
-/// By hash, in order.
-const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+#[derive(Clone, Copy)]
+enum Grid {
+    Tile8,
+    FinalGather,
+    Content,
+}
+
+/// Programs that can exceed [`PART`] groups in x, sorted by hash.
+const OVER: &[(&str, Grid)] = &[
+    ("0ea6fac38d096770", Grid::Content),     // DenoiseShadowMaskLDSPacked
+    // VODKA #4224 (da135e6, Vukolak, CoverRat, mirjomi), LarpCity Grid::Content.
+    ("0f303afc7d91c03a", Grid::Content),     // TrailMapBlitBlurCombineFade_indirect
+    ("1a90e86251be0059", Grid::Content),     // IndirectApplyDiffusionInScattering
+    ("1f1fbd86759b3da2", Grid::Tile8),       // ProjDecalReduceClassification_Scalarized
+    ("2dc364df5d3278b8", Grid::FinalGather), // FinalGather_0_1_1_0
+    ("34992f2b65a789a5", Grid::Tile8),       // TemporalResolve1_Alpha
+    ("559d9f0184e15fe3", Grid::Content),     // TraceShadowRays_Checkerboard
+    ("71883e40620a567a", Grid::Tile8),       // TemporalResolve2_Opaque_FrameStatistics
+    ("731a39171b568298", Grid::Content),     // IndirectApplyDiffusionInScattering_HeatHaze
+    ("940c2635dc1312f4", Grid::FinalGather), // FinalGather_1_1_1_0
+    ("b96880482a17f632", Grid::Tile8),       // ProjDecalReduceClassification_Vectorized
+    ("c4183d3cbee28e8e", Grid::Tile8),       // ProjDecalResolve_Vectorized
+    ("cad2edef5ecea3ba", Grid::Tile8),       // Transmission
+    ("e4a9f58e3acfcf7b", Grid::Tile8),       // ProjDecalResolve_Scalarized
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
+#[cfg(feature = "diagnostics")]
 const BOUNDED: &[(&str, Bound)] = &[
     ("0184869d6e47e5fa", Bound::Writer), // Gather_Classified_8
     ("037ba4fa5aecbf89", Bound::Writer), // Gather_Classified_15
@@ -695,8 +810,9 @@ const BOUNDED: &[(&str, Bound)] = &[
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`].
+#[cfg(feature = "diagnostics")]
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
+    if OVER.binary_search_by_key(&hash, |&(h, _)| h).is_ok() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -906,32 +1022,81 @@ mod tests {
 
     #[test]
     fn indirect_clamp_source_compiles_with_rect_expand() {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static HLSL source and entry strings live through the call.
-        let res = unsafe {
-            D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
-                s!("clamp"),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        if let Err(e) = res {
-            let msg = errors.map(|b| {
-                // SAFETY: valid D3DBlob memory.
-                let slice = unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) };
-                String::from_utf8_lossy(slice).into_owned()
-            });
-            panic!("indirect SOURCE failed to compile ({e}): {msg:?}");
+        for mode in [SplitMode::Native, SplitMode::Extended] {
+            let src = mode.source();
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: HLSL source and entry strings live through the call.
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    s!("clamp"),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            if let Err(e) = res {
+                let msg = errors.map(|b| {
+                    // SAFETY: valid D3DBlob memory.
+                    let slice = unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) };
+                    String::from_utf8_lossy(slice).into_owned()
+                });
+                panic!("indirect SOURCE ({mode:?}) failed to compile ({e}): {msg:?}");
+            }
+            assert!(code.is_some());
         }
-        assert!(code.is_some());
+    }
+
+    #[test]
+    fn arc_split_oversized_trail_and_scattering() {
+        assert!(OVER.windows(2).all(|p| p[0].0 < p[1].0));
+        for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            #[cfg(feature = "diagnostics")]
+            assert!(bounded(hash).is_none());
+            for mode in [SplitMode::Native, SplitMode::Wine, SplitMode::Extended] {
+                for size in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+                    let plan = mode.plan(hash, size).unwrap();
+                    let records = split_records(0, plan).collect::<Vec<_>>();
+                    assert_eq!(records.len(), mode.capacity() as usize);
+                    assert!(records.iter().all(|r| r.count_at.is_none()));
+                    assert!(plan.unconditional * PART >= 130_000);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arc_split_plan_gates_empty_tails_on_native_d3d12() {
+        let mode = SplitMode::select(false, None);
+        assert_eq!(mode.capacity(), 4);
+        assert_eq!(mode.bytes(), 48);
+
+        // 1080p FinalGather: 120 * 68 * 8 = 65,280 <= 65,535 -> 1 unconditional + 3 count-gated tails.
+        let fg_1080 = mode.plan("2dc364df5d3278b8", (1920, 1080)).unwrap();
+        let recs_1080: Vec<_> = split_records(0, fg_1080).collect();
+        assert_eq!(recs_1080.len(), 4);
+        assert_eq!(recs_1080[0].count_at, None);
+        assert_eq!(recs_1080[1].count_at, Some(12));
+        assert_eq!(recs_1080[2].count_at, Some(24));
+        assert_eq!(recs_1080[3].count_at, Some(36));
+
+        // 1440p FinalGather: 160 * 90 * 8 = 115,200 -> 2 unconditional + 2 count-gated tails.
+        let fg_1440 = mode.plan("2dc364df5d3278b8", (2560, 1440)).unwrap();
+        let recs_1440: Vec<_> = split_records(0, fg_1440).collect();
+        assert_eq!(recs_1440[0].count_at, None);
+        assert_eq!(recs_1440[1].count_at, None);
+        assert_eq!(recs_1440[2].count_at, Some(24));
+        assert_eq!(recs_1440[3].count_at, Some(36));
+
+        // Content-dependent grid stays unconditional across all 4 parts.
+        let content = mode.plan("559d9f0184e15fe3", (1920, 1080)).unwrap();
+        assert!(split_records(0, content).all(|r| r.count_at.is_none()));
     }
 }

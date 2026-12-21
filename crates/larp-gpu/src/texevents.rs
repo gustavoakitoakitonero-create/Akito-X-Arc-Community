@@ -705,6 +705,10 @@ impl Hosted {
         &self.desc
     }
 
+    pub(crate) fn promoted_depth(&self) -> bool {
+        crate::resource::promoted_placed_depth(&self.title)
+    }
+
     /// A copy of this one in `texture` (`bytes` on the card, placed in a
     /// fuller heap by `crate::texheap::relocate`, in the copy-destination
     /// state): the same description and resting state, made already, never

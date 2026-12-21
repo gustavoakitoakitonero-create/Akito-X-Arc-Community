@@ -34,6 +34,8 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
+    // Scheduling provenance only. Never serialized as part of the native PSO.
+    promoted_from_d16: bool,
     samples: DXGI_SAMPLE_DESC,
     described: OnceLock<String>,
 }
@@ -86,6 +88,7 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            promoted_from_d16: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -289,7 +292,9 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
-                    self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    let source = crate::resource::pc_format(f);
+                    let effective = crate::resource::arc_dsv(source);
+                    self.set_depth_format(source, effective);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -305,7 +310,27 @@ impl GraphicsState {
         self.described.get_or_init(|| self.format_description())
     }
 
+    fn set_depth_format(&mut self, source: u32, effective: u32) {
+        self.depth_format = DXGI_FORMAT(effective as i32);
+        self.promoted_from_d16 = source == DXGI_FORMAT_D16_UNORM.0 as u32
+            && self.depth_format == DXGI_FORMAT_D32_FLOAT;
+        self.described.take();
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_depth(&mut self, source: u32, effective: u32) {
+        self.set_depth_format(source, effective);
+    }
+
+    pub(super) fn d16_preload_description(&self) -> Option<String> {
+        self.promoted_from_d16.then(|| self.format_with_depth(DXGI_FORMAT_D16_UNORM))
+    }
+
     fn format_description(&self) -> String {
+        self.format_with_depth(self.depth_format)
+    }
+
+    fn format_with_depth(&self, depth_format: DXGI_FORMAT) -> String {
         use std::fmt::Write as _;
         let mut out = String::with_capacity(512);
         let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
@@ -330,7 +355,7 @@ impl GraphicsState {
         let _ = write!(
             out,
             "] {} {} {:?} {} {:?}",
-            self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
+            self.strip_cut.0, self.topology.0, self.targets, depth_format.0, self.samples
         );
         out
     }

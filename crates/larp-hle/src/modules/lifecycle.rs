@@ -58,6 +58,10 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("larp.wndproc");
+const ARC_CAPTION: PCWSTR = w!("Akito X ARC");
+fn game_window(parent: HWND, style: u32) -> bool {
+    parent.is_null() && style & wm::WS_CHILD == 0
+}
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -75,6 +79,8 @@ pub extern "system" fn CreateWindowExW(
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let name = if game_window(parent, style) { ARC_CAPTION } else { name };
+    // SAFETY: the replacement points to a static, terminated game caption.
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -101,6 +107,8 @@ pub extern "system" fn CreateWindowExA(
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let name = if game_window(parent, style) { b"Akito X ARC\0".as_ptr() } else { name };
+    // SAFETY: the replacement points to a static, terminated game caption.
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -200,6 +208,11 @@ extern "system" fn window_proc(
             wm::RemovePropW(hwnd, TITLE_PROC);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+        // Preserve child controls, owner windows and message-only helpers.
+        let lparam = if message == wm::WM_SETTEXT && wm::GetParent(hwnd).is_null()
+            && (wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_CHILD) == 0 {
+            ARC_CAPTION as LPARAM
+        } else { lparam };
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
 }
@@ -319,5 +332,40 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[test]
+#[ignore = "Windows interactive desktop, hidden windows"]
+fn arc_caption_win32() {
+    use std::ptr::null_mut;
+    fn caption(hwnd: HWND) -> String {
+        let mut s = [0u16; 96];
+        // SAFETY: valid test window, buffer holds 96 WCHARs.
+        let n = unsafe { wm::GetWindowTextW(hwnd, s.as_mut_ptr(), 96) };
+        String::from_utf16(&s[..n as usize]).unwrap()
+    }
+    for ansi in [false,true] {
+        let hwnd=if ansi {
+            CreateWindowExA(0,c"STATIC".as_ptr().cast(),c"AMERICAS | game".as_ptr().cast(),wm::WS_OVERLAPPEDWINDOW,0,0,400,220,null_mut(),null_mut(),null_mut(),null_mut())
+        } else {
+            CreateWindowExW(0,w!("STATIC"),w!("AMERICAS"),wm::WS_OVERLAPPEDWINDOW,0,0,400,220,null_mut(),null_mut(),null_mut(),null_mut())
+        };
+        assert!(!hwnd.is_null());
+        assert_eq!(caption(hwnd),"Akito X ARC");
+        let child=CreateWindowExW(0,w!("STATIC"),w!("sub"),wm::WS_CHILD,0,0,32,20,hwnd,null_mut(),null_mut(),null_mut());
+        assert_eq!(caption(child),"sub");
+        // SAFETY: only windows created above on this thread, no game or message loop.
+        unsafe {
+            wm::SetWindowTextA(hwnd,c"AMERICAS | 23 FPS".as_ptr().cast());
+            assert_eq!(caption(hwnd),"Akito X ARC");
+            wm::SetWindowPos(hwnd,null_mut(),0,0,640,360,wm::SWP_NOACTIVATE | wm::SWP_NOZORDER);
+            wm::SetWindowTextW(hwnd,w!("AMERICAS | 60 FPS"));
+            assert_eq!(caption(hwnd),"Akito X ARC");
+            wm::SetWindowTextW(child,w!("child"));
+            assert_eq!(caption(child),"child");
+            println!("ANSI={ansi} title={} child={}",caption(hwnd),caption(child));
+            assert_ne!(wm::DestroyWindow(hwnd),0);
+        }
     }
 }

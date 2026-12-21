@@ -24,7 +24,9 @@ pub(crate) fn enabled() -> bool {
 #[derive(Default)]
 pub(crate) struct Observations {
     pub(crate) motion_draws: usize,
+    pub(crate) boundary: Option<Box<pixels::boundary::Span>>,
     pub(crate) field: Vec<pixels::field::Binding>,
+    pub(crate) direction: Vec<pixels::direction::Event>,
     pub(crate) points: Vec<pixels::Sample>,
     pub(crate) samples: Vec<Pending>,
     pub(crate) checks: Vec<Check>,
@@ -41,6 +43,10 @@ pub(crate) struct Check {
 }
 
 impl Check {
+    pub(crate) fn stripe(&self) -> bool {
+        self.stage == "before" && stripe_window(self.clock)
+    }
+
     pub(crate) fn submitted(&self, list: &HostList) {
         let submitted = list.layout_at_prefix(&self.texture, 0, self.count);
         tracing::info!(stage = self.stage, pair = self.pair, clock = self.clock,
@@ -84,6 +90,24 @@ fn late_target(clock: u64, targets: &[u64]) -> bool {
     targets.iter().any(|n| n.abs_diff(clock) <= 1)
 }
 
+// The same bounded windows as input probes. Keep legacy RGB tags for
+// the original upper band only. The title clock is not a present ID.
+pub(crate) fn stripe_window(clock: u64) -> bool {
+    crate::host::arc_args::mesh_input::stripe_9332()
+        && enabled()
+        && (late_target(clock, crate::host::arc_args::point_windows())
+            || pixels::surface::includes(clock))
+}
+
+pub(super) fn stripe_row(size: [u32; 2]) -> Option<u32> {
+    match size {
+        [1280, 720] => Some(319),
+        [1120, 624] => Some(277),
+        [1920, 1080] => Some(479),
+        _ => None,
+    }
+}
+
 fn ticket(
     list: &HostList,
     input: &ID3D12Resource,
@@ -94,6 +118,9 @@ fn ticket(
     if clock < start || list.compute || input.as_raw() == output.as_raw() {
         return None;
     }
+    // v3 measures only requested bursts. Do not spend thousands of
+    // readbacks while the user loads the save and places the camera.
+    if pixels::burst_only() && !pixels::surface::includes(clock) {return None;}
     if clock - start >= 6000 {
         static TARGETS: OnceLock<Vec<u64>> = OnceLock::new();
         static LATE: AtomicU64 = AtomicU64::new(0);
@@ -126,7 +153,18 @@ pub(crate) fn before(
     if !enabled() || !*PRE.get_or_init(|| std::env::var("LARP_ARC_RGB_BEFORE").as_deref() == Ok("1")) {
         return None;
     }
+    if pixels::burst_only() && !list.compute && d.upscale == [1920,1080]
+        && matches!(d.render,[1120,624]|[1280,720]) {
+        // Track the live owner even in the frame immediately before a burst.
+        pixels::field::remember(d,motion,depth);
+    }
     let t = ticket(list, input, output)?;
+    if stripe_window(t.clock) {
+        let room = crate::pipeline::avail_memory_headroom();
+        let bytes = host::optional_copy_budget(room);
+        tracing::info!(clock=t.clock, pair=t.pair, list=list.id(), ?room, bytes,
+            "Arc stripe budget before points");
+    }
     pixels::input(list,d,&t,input,depth,motion);
     copy(list, d.color, input, d.render, "before", t.clock, t.pair);
     Some(t)
@@ -211,7 +249,7 @@ fn copy(
     if let Some([before, _]) = &bracket {
         barriers::record_textures(&list.list, std::slice::from_ref(before));
     }
-    let p = Probe::issue(host, list, src, &mut spare, Some(active));
+    let p = Probe::issue(host, list, src, &mut spare, Some((active, clock)));
     if let Some([_, after]) = &bracket {
         barriers::record_textures(&list.list, std::slice::from_ref(after));
     }
@@ -247,6 +285,52 @@ fn channels(format: i32, p: &[u8]) -> Option<[u16; 3]> {
         _ => None,
     }
 }
+// Two columns of 16 input texels, or 24 output pixels. Use the same y
+// for both. Report quantized means only, in the domain of each texture.
+pub(super) fn stripe_means(layout: Layout, row: &[u8]) -> Option<[[u16; 3]; 2]> {
+    let (centers, half) = match (layout.width, layout.height) {
+        (1280, 720) => ([1070usize, 1254], 8),
+        (1120, 624) => ([936usize, 1097], 7),
+        (1920, 1080) => ([1605usize, 1881], 12),
+        _ => return None,
+    };
+    let step = layout.pixel_bytes()?;
+    if row.len() != step * layout.width as usize {
+        return None;
+    }
+    let mut result = [[0; 3]; 2];
+    for (v, x) in result.iter_mut().zip(centers) {
+        let mut sum = [0u32; 3];
+        for p in row[(x - half) * step..(x + half) * step].chunks_exact(step) {
+            let c = channels(layout.format, p)?;
+            for (a, b) in sum.iter_mut().zip(c) {
+                *a += u32::from(b);
+            }
+        }
+        *v = sum.map(|n| (n / (2 * half) as u32) as u16);
+    }
+    Some(result)
+}
+
+pub(super) fn record_stripe(stage: &str, clock: u64, pair: u64, layout: Layout, y: u32, row: &[u8]) {
+    let means = stripe_means(layout, row);
+    tracing::info!(stage,clock,pair,width=layout.width,height=layout.height,y,
+        format=layout.format,?means,"Arc stripe RGB");
+}
+
+#[test]
+fn arc_stripe_rejects_ambiguous_rgb() {
+    let layout = Layout { width: 1280, height: 720, format: 10 };
+    let mut row = vec![0u8; 1280 * 8];
+    assert_eq!(stripe_row([1280, 720]), Some(319));
+    assert_eq!(stripe_row([1920, 1080]), Some(479));
+    assert_eq!(stripe_row([1280, 719]), None);
+    assert_eq!(stripe_means(layout, &row[1..]), None);
+    assert_eq!(stripe_means(layout, &row), Some([[0; 3]; 2]));
+    row[1254 * 8 + 1] = 0x7e;
+    assert_eq!(stripe_means(layout, &row), None);
+}
+
 pub(super) fn record<const N: usize>(stage: &str, clock: u64, pair: u64, layout: Layout, rows: [&[u8]; N]) {
     use std::fmt::Write;
     let Some(step) = layout.pixel_bytes() else {

@@ -41,6 +41,10 @@ pub struct Paths {
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
     pub console: String,
+    pub console_pro: bool,
+    pub game_step: crate::console_profiles::GameStep,
+    pub graphics_api: String,
+    pub legacy_dx12: bool,
     pub resolution: String,
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
@@ -74,6 +78,10 @@ impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
             console: "series-s".into(),
+            console_pro: false,
+            game_step: crate::console_profiles::GameStep::Auto,
+            graphics_api: "dx12".into(),
+            legacy_dx12: false,
             resolution: DEFAULT.into(),
             skip_intro: true,
             stream_budget: None,
@@ -94,7 +102,7 @@ impl Default for LaunchOptions {
             ultrawide: false,
             allow_tearing: true,
             vsync: false,
-            async_compute: true,
+            async_compute: false,
             weather_fix: false,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
@@ -228,6 +236,10 @@ impl Config {
                     config.launch.rt = "hardware".into();
                     dirty = true;
                 }
+                if !matches!(config.launch.graphics_api.as_str(), "dx12" | "vulkan") {
+                    config.launch.graphics_api = "dx12".into();
+                    dirty = true;
+                }
                 if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
                     config.language = default_language();
                     dirty = true;
@@ -255,6 +267,11 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let options = &self.launch;
+        ensure!(
+            !options.console_pro || (options.console == "series-x" && options.graphics_api == "dx12"
+                && !options.legacy_dx12 && options.rt == "hardware" && !options.async_compute),
+            "PS5 Pro requer o renderizador integrado em Series X, DX12 e RT Hardware, com Async Compute desligado."
+        );
         ensure!(
             matches!(options.console.as_str(), "series-x" | "series-s"),
             "Choose a console"
@@ -293,6 +310,10 @@ impl Config {
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
             "Choose a ray tracing mode"
+        );
+        ensure!(
+            matches!(options.graphics_api.as_str(), "dx12" | "vulkan"),
+            "Choose a graphics API"
         );
         ensure!(
             SUPPORTED_LANGUAGES.contains(&self.language.as_str()),
@@ -382,6 +403,7 @@ pub fn is_launcher_exe(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .is_some_and(|n| {
             n.eq_ignore_ascii_case("AkitoX-Arc.exe")
+                || n.eq_ignore_ascii_case("AkitoX-Arc-BM3.exe")
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
         });
     if by_name {

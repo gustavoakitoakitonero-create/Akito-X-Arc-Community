@@ -1,47 +1,59 @@
-# Akito X Arc · Intel Arc on DirectX 12
+# Akito X ARC 0.7.0 · Battlemage Edition
 
-## Intel Arc A-Series & B-Series testers needed · Precisamos de testadores com Intel Arc A e B
+**Open-source Windows launcher for Intel Arc graphics cards.** Akito X ARC is a community fork of VODKA with an integrated Battlemage DX12 renderer. Project author and maintainer · [Gustavo Akito](https://github.com/gustavoakitoakitonero-create). See [upstream authors and licenses](CREDITS.md).
 
-**Have an Intel Arc A-Series or B-Series GPU?** Help us check whether distant objects flicker or jump into view. A clean run matters too. You don’t need to code.
+**Up to 28 FPS without Frame Generation** on the Intel Arc B580 during the best five-second window of a two-minute KR06B test. That run averaged **23.41 base FPS**. The result comes from a development build and varies with the scene.
 
-**Tem uma Intel Arc da série A ou B?** Ajude a descobrir em quais placas os objetos distantes piscam ou aparecem perto da câmera. Se a imagem ficar estável, conte também. Não precisa saber programar.
+[Download 0.7.0 for Windows x64](https://github.com/gustavoakitoakitonero-create/Akito-X-Arc-Community/releases/tag/v0.7.0) · [Install or update](START-HERE.md) · [Benchmarks](https://gustavoakitoakitonero-create.github.io/Akito-X-Arc-Site/) · [Changes](CHANGELOG.md)
 
-**[Join Discord · Entrar no Discord](https://discord.gg/sGXFsScgjz)  ·  [Join Fluxer · Entrar no Fluxer](https://fluxer.gg/MAJWu49z)**
+## Português
 
-Start in **#my-intel-gpu** with your model, VRAM and driver. See **#open-testing** for the current test and share your findings in **#results-and-bugs**.
+**Launcher de código aberto para Intel Arc, por Gustavo Akito.** Na B580, o Akito X ARC chegou a **28 FPS sem geração de quadros** durante cinco segundos. A média do percurso completo de dois minutos ficou em **23,41 FPS base**. O ensaio usou a versão experimental KR06B, com saída em Full HD. O desempenho varia com a cena.
 
-Informe modelo, VRAM e driver em **#my-intel-gpu**. Veja o teste em **#open-testing** e envie o resultado em **#results-and-bugs**.
+[Instalar ou atualizar](START-HERE.md#instalação-ou-atualização) · [Medição completa](https://gustavoakitoakitonero-create.github.io/Akito-X-Arc-Site/pt-br.html)
 
-[English guide](https://gustavoakitoakitonero-create.github.io/Akito-X-Arc-Site/#test-guide) · [Guia em português](https://gustavoakitoakitonero-create.github.io/Akito-X-Arc-Site/pt-br.html#test-guide)
+## Intel Arc A-Series and B-Series testers wanted
 
-[December 16 update · Mudanças desde a Community 01](UPDATE-2026-12-16.md)
+Players with A-Series and B-Series cards can help check distant objects, trees, boats, controls and frame times. Please report clean runs too. Share the GPU, driver, build, scene, resolution, RT and FG settings, time played and reproducible symptoms. Omit personal data, saves, logs and game assets.
 
-Experimental Windows x64 compatibility research for Intel Arc A-Series and B-Series graphics cards. The Arc B580 is our reference GPU. This is the **Community 02 source preview**. The published Windows download remains **Community 01**.
+**Procuramos testadores com placas Arc A e B.** Entre em **#my-intel-gpu**, consulte **#open-testing** e conte como foi em **#results-and-bugs**. Não é preciso programar.
 
-[Community 01 Windows kit and checksums](https://github.com/gustavoakitoakitonero-create/Akito-X-Arc-Community/releases/tag/community-01) · [Setup guide](START-HERE.md) · [Benchmarks](https://gustavoakitoakitonero-create.github.io/Akito-X-Arc-Site/) · [Português](https://gustavoakitoakitonero-create.github.io/Akito-X-Arc-Site/pt-br.html) · [Discord](https://discord.gg/sGXFsScgjz)
+[Discord](https://discord.gg/sGXFsScgjz) · [Fluxer](https://fluxer.gg/MAJWu49z)
 
-## What we want to learn
+## What is included
 
-Can other Arc cards reproduce green flashes, dark geometry or a device hang? Report the GPU, driver, build, scene, duration, resolution, XeSS setting, RT state and steps to reproduce in the results forum. Use only authorized software. Never share game files or unredacted logs.
+- Windows launcher, local game and controller configuration, shader preparation, cache reuse, and a DirectX 12 path built from Battlemage Unified v0.6.1-test with Akito changes.
+- Independent Series S and Series X profiles. PS5 Pro is an experimental quality preset on the Series X execution path with XeSS. Native PS5 emulation and PSSR are unavailable.
+- B580-specific individual descriptor counters, temporary CPU memory reuse and hybrid uploads. These settings can be disabled for a single launcher process with `AKITO_BM4_DISABLE=1`. This keeps the same integrated core.
+- The earlier DX12 path and experimental Vulkan code remain available. The integrated Series S DX12 path is the reference. Use the built-in B580 preset after upgrading to avoid inheriting incompatible options.
+- The package uses your own local cache and data folders. The launcher verifies the matching executables and DX12 shader inventory before use. Download missing runtimes through the launcher.
 
-The 0.6.1 launcher preview uses a DX12 core that keeps geometry and mapping references alive until their upload completes. On the B580, two isolated clipping tests matched the CPU reference for 96 cases and detected all 32 intentionally misplaced vertices. The game still shows distant flicker, misplaced surfaces and incorrect reflections. Sustained 30 FPS and stability across Arc models remain open. See [the test notes](TEST-NOTES.md).
+## Tested configuration
 
-## Build Community 02
+Windows 11 x64, Intel Core i7-10700K, 32 GB RAM, Intel Arc B580 12 GB, driver 32.0.101.9261. Use an AVX2 CPU, WebView2, a compatible DX12 driver and an authorized installation. Start with Series S, 1080p output, XeSS Balanced, hardware RT, high global illumination, and Frame Generation and Async Compute off.
 
-Use a clean checkout on Windows x64. Install Visual Studio C++ build tools, MSVC, the Windows SDK including DXC, WebView2, Rust 1.98.1 via rustup, PowerShell 7.4 or later, Node.js 24 and pnpm 11.25.0. Use a path without spaces. Internet access is needed for uncached dependencies and upstream license notices.
+| Development test | Duration | Mean base FPS | What was observed |
+| --- | ---: | ---: | --- |
+| KR06B, individual counters and CPU reuse | 120 s | 23.41 | 2,810 frames. Best five seconds averaged 28.00 FPS |
+| KR06B, counters, CPU reuse and hybrid uploads | 300 s | 21.74 | Player reported stable image and controls |
+| W1, stationary balcony camera | 120 s | 16.22 | Independent research build, 9.94 FPS 1% low |
+
+The first test used DX12, Series S, XeSS at 1136 × 640 to 1920 × 1080, hardware RT, a 120 FPS cap and FG off. We counted engine frames in 24 consecutive five-second intervals. The interval from 50 to 55 seconds contained 140 frames. Per-second counts were 28, 27, 27, 30 and 28. The complete sample lasted 120.015 s. The 1% low was 13.05 FPS. P50/P95/P99 frame times were 41.66/59.01/70.87 ms. The route and executable affect results. These measurements do not certify a frame rate for the portable build.
+
+## Current limits
+
+The player confirmed that the BM2 Series S session on the B580 no longer showed the earlier object flicker, disappearing trees or misplaced geometry. Other cards, scenes and drivers still need coverage. Boats can flip or move slowly in heavier Series X and Pro scenes. GPU hangs have occurred in earlier experiments. Stop after a driver hang and keep system protections enabled. Sustained 30 base FPS remains an open target. The portable build needs wider gameplay validation.
+
+## Build the public source
+
+Use a clean checkout in a path without spaces on Windows x64, Rust 1.98.1 via rustup, Visual Studio C++ tools, Windows SDK with DXC on PATH, WebView2, PowerShell 7.4+, Node.js 24 and pnpm 11.25. Internet is needed for uncached dependencies and notices.
 
 ```powershell
-git clone --branch main https://github.com/gustavoakitoakitonero-create/Akito-X-Arc-Community.git
-Set-Location Akito-X-Arc-Community
 ./scripts/community-build.ps1
 ```
 
-The build uses the pinned Cargo and pnpm lockfiles. The build script runs frontend tests and builds the core and launcher. The packaging script checks the shader set, collects notices and creates a fresh Windows ZIP and SHA-256 manifest in `out`. The application fetches additional components separately when requested. Use the steps in [START-HERE.md](START-HERE.md). The scripts for other distributions in the upstream history are not the release procedure for Community 02.
+The script builds the integrated renderer in `battlemage/` and the original backend at the root, compiles the shaders, tests the launcher and writes the ZIP and checksums in `out/`. Extract the package outside the source tree before first use.
 
-## Origin and changes
+## Licensing
 
-Fork of VODKA by skuza and contributors, based on revision `88d765f726927340520885a15d95ec960cc3e2ce`. Akito X Arc modifications from December 12–16, 2026 include changes through `cb0df1c83f7e5b7b115114740989c33d1bb26216` and subsequent meshlet diagnostics in this source tree. They cover Arc adapter selection, XeSS Super Resolution, shader and buffer fixes, memory allocation and diagnostics. Frame generation is disabled. The public snapshot uses separate packaging scripts and omits local backup and monitoring jobs.
-
-[GPL-3.0-or-later](LICENSE) · [Credits and upstream notices](CREDITS.md) · [Technical report in Portuguese](RELATORIO-E-PLANO-ARC.md)
-
-No game, proprietary SDKs, keys, saves, crash dumps or personal configuration are distributed here. This project is independent of Intel, Microsoft and the game publisher.
+GPL-3.0-or-later with third-party notices preserved. See [LICENSE](LICENSE), [CREDITS.md](CREDITS.md), [VODKA history](README-VODKA.md) and the source archive for this version. No game files, save data, personal caches or vendor runtime DLLs are distributed. Independent project, unaffiliated with Intel, Microsoft or Sony.

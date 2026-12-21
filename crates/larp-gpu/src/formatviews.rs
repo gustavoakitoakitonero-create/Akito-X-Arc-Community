@@ -51,7 +51,7 @@ pub(crate) fn pair(written: u32, read: u32) -> bool {
 /// access) that is no depth texture and has one sample; and the title's own
 /// castable list `title` (`crate::resource::create_committed3`), in the
 /// host's formats.
-pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) -> Vec<u32> {
+pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32], promoted: bool) -> Vec<u32> {
     const DEPTH: u32 = 0x2;
     const UNORDERED: u32 = 0x4;
     let mut casts: Vec<u32> = if flags & UNORDERED != 0 && flags & DEPTH == 0 && samples <= 1 {
@@ -60,11 +60,21 @@ pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) ->
         Vec::new()
     };
     for f in title.iter().map(|&f| crate::resource::pc_format(f)) {
+        let f = crate::resource::arc_depth_view(f, flags & DEPTH != 0 && promoted);
         if f != 0 && f != format && !casts.contains(&f) {
             casts.push(f);
         }
     }
     casts
+}
+
+#[test]
+fn vk04_depth_casts_follow_source_and_keep_native_d32() {
+    let views = [54, 55, 56, 57, 0, 54];
+    assert_eq!(casts_for(39, 2, 1, &views, true), [41, 40, 42]);
+    assert_eq!(casts_for(39, 2, 1, &views, false), [54, 55, 56, 57]);
+    assert_eq!(casts_for(39, 0, 1, &views, true), [54, 55, 56, 57]);
+    assert_eq!(casts_for(42, 4, 1, &[], false), [67]);
 }
 
 /// Counts: since the start unless said.

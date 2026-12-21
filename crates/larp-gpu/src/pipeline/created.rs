@@ -52,10 +52,10 @@ use super::Shader;
 use super::host::GraphicsState;
 
 pub(super) const FILE: &str = "created-pipelines.bin";
-const TAG: &[u8; 8] = b"VICPSOS1";
+pub(super) const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
 pub(super) const SHADERS_FILE: &str = "created-shaders.bin";
-const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
+pub(super) const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 pub(super) const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the pipelines actually drawn in earlier runs, a line each, so
@@ -546,7 +546,7 @@ impl<'a> Reader<'a> {
 }
 
 /// One record's body.
-fn listed(body: &[u8]) -> Option<Listed> {
+pub(super) fn listed(body: &[u8]) -> Option<Listed> {
     let mut at = Reader(body);
     let mut shaders = Vec::new();
     for _ in 0..at.u8()? {
@@ -726,6 +726,33 @@ mod arc_mesh_ssa {
         merge: bool,
         other_wave: bool,
         unresolved: bool,
+        inactive_operands: usize,
+    }
+
+    // DXIL BufferLoad, RawBufferLoad and SampleLevel signatures. Only ignore
+    // unused coordinates when the *same* handle has an explicit, literal
+    // ResourceProperties annotation. Never hide a missing operand of an
+    // unrecognised call, an index, a structured-buffer offset, or poison.
+    fn inactive(expr: &str, defs: &HashMap<&str, &str>) -> Option<usize> {
+        let (_, call) = expr.split_once("@dx.op.")?;
+        let (op, args) = call.split_once('(')?;
+        let (args, _) = args.split_once(')')?;
+        let a: Vec<_> = args.split(',').map(str::trim).collect();
+        let h = a.get(1)?.strip_prefix("%dx.types.Handle ")?;
+        let (_, annotation) = defs.get(h)?.split_once("@dx.op.annotateHandle(")?;
+        let (_, props) = annotation.split_once("%dx.types.ResourceProperties { i32 ")?;
+        let kind = props.split_once(',')?.0.parse::<u32>().ok()? & 255;
+        let slots: &[usize] = match (op.split('.').next()?, kind, a.len()) {
+            ("rawBufferLoad", 11, 6) | ("bufferLoad", 10 | 11, 4) => &[3],
+            ("getDimensions", 10..=12, 3) => &[2],
+            ("sampleLevel", 1, 11) => &[4, 5, 6, 8, 9],
+            ("sampleLevel", 2, 11) => &[5, 6, 9],
+            ("sampleLevel", 4, 11) => &[6],
+            ("textureGather", 2, 10) => &[5, 6],
+            _ => return None,
+        };
+        let count = slots.iter().filter(|&&i| matches!(a[i], "i32 undef" | "float undef")).count();
+        (count > 0 && expr.matches("undef").count() == count).then_some(count)
     }
 
     fn trace<'a>(
@@ -737,6 +764,8 @@ mod arc_mesh_ssa {
         let mut work: Vec<_> = args.iter().map(|&a| (a, false)).collect();
         let mut seen = HashSet::new();
         while let Some((expr, upstream)) = work.pop() {
+            let ignored = if expr.contains("undef") { inactive(expr, defs) } else { None };
+            out.inactive_operands += ignored.unwrap_or(0);
             // LLVM predecessor labels in phi nodes are not value operands.
             for part in expr.split('[') {
                 let values = if expr.starts_with("phi ") {
@@ -745,7 +774,7 @@ mod arc_mesh_ssa {
                     part
                 };
                 for token in values.split(|c: char| !(c.is_ascii_alphanumeric() || "._%-".contains(c))) {
-                    if matches!(token, "undef" | "poison") { out.unresolved = true; }
+                    if token == "poison" || (token == "undef" && ignored.is_none()) { out.unresolved = true; }
                     if !token.starts_with('%') || token.starts_with("%dx.") || !seen.insert((token, upstream)) {
                         continue;
                     }
@@ -777,12 +806,26 @@ mod arc_mesh_ssa {
         out
     }
 
+    // Stronger than dependency: the destination is precisely the flattened
+    // group thread index, with no indexing through memory or arithmetic.
+    fn flat_slots(args: &[&str], defs: &HashMap<&str, &str>) -> bool {
+        !args.is_empty() && args.iter().all(|arg| {
+            arg.strip_prefix("i32 ").and_then(|key| defs.get(key)).is_some_and(|rhs| {
+                rhs.split(';').next().unwrap_or_default().trim()
+                    == "call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)"
+            })
+        })
+    }
+
     pub(super) fn report<'a>(id: &str, ir: &'a str, defs: &HashMap<&'a str, &'a str>) {
         let position = position_id(ir);
         let mut sites = HashMap::new();
         let mut vertices = vec![];
         let mut primitives = vec![];
         let mut indices = vec![];
+        let mut vertex_slots = vec![];
+        let mut primitive_slots = vec![];
+        let mut broadcasts = vec![];
         let mut xyz = vec![];
         let mut w = vec![];
         let mut unsupported = 0;
@@ -794,6 +837,7 @@ mod arc_mesh_ssa {
             if op.starts_with("waveReadLaneFirst.") {
                 if let Some((key, _)) = code.split_once(" = ") {
                     sites.insert(key, sites.len() + 1);
+                    broadcasts.push((sites.len(), rest.split(')').next().unwrap_or_default()));
                 } else {
                     unsupported += 1;
                 }
@@ -809,15 +853,19 @@ mod arc_mesh_ssa {
                     vertices.push(*v);
                     primitives.push(*p);
                 }
-                // Skip primitive/vertex addresses. The values are the actual
-                // three corners (including cull selects) or the stored scalar.
-                ("emitIndices", [_, _, a, b, c]) => indices.extend([*a, *b, *c]),
-                (name, [_, sig, _, col, value, _]) if name.starts_with("storeVertexOutput.") => {
+                // A correct position written to the wrong vertex can still
+                // change a triangle. Keep destination and value paths separate.
+                ("emitIndices", [_, slot, a, b, c]) => {
+                    primitive_slots.push(*slot);
+                    indices.extend([*a, *b, *c]);
+                }
+                (name, [_, sig, _, col, value, slot]) if name.starts_with("storeVertexOutput.") => {
                     let Some(sig) = sig.strip_prefix("i32 ").and_then(|n| n.parse::<u32>().ok()) else {
                         unsupported += 1;
                         continue;
                     };
                     if Some(sig) == position {
+                        vertex_slots.push(*slot);
                         match *col {
                             "i8 0" | "i8 1" | "i8 2" => xyz.push(*value),
                             "i8 3" => w.push(*value),
@@ -830,7 +878,14 @@ mod arc_mesh_ssa {
         }
         println!("Arc mesh SSA {id} broadcasts={} position_resolved={} unsupported={unsupported} data_flow_only=true",
             sites.len(), position.is_some());
+        println!("Arc mesh slot identity {id} vertex={} primitive={}",
+            flat_slots(&vertex_slots, defs), flat_slots(&primitive_slots, defs));
+        for (site, input) in broadcasts {
+            let source = trace(&[input], defs, &sites);
+            println!("Arc mesh broadcast {id} site={site} {source:?}");
+        }
         for (sink, args) in [("vertices", vertices), ("primitives", primitives),
+            ("vertex_slot", vertex_slots), ("primitive_slot", primitive_slots),
             ("indices", indices), ("position_xyz", xyz), ("position_w", w)]
         {
             // An empty sink means no operands resolved, never proof of independence.
@@ -858,6 +913,56 @@ mod arc_mesh_ssa {
         assert_eq!(both.first_sites, BTreeSet::from([1]));
         assert!(trace(&["i32 %missing"], &defs, &sites).unresolved);
         assert!(!trace(&["i32 0"], &defs, &sites).lane_before_first);
+    }
+
+    #[test]
+    fn vk04_mesh_texture_dimension_controls_inactive_operands() {
+        for (kind, coords, offsets, count) in [
+            (1, "float undef, float undef, float undef", "i32 undef, i32 undef", 5),
+            (2, "float 0.0, float undef, float undef", "i32 0, i32 undef", 3),
+            (4, "float 0.0, float 0.0, float undef", "i32 0, i32 0", 1),
+        ] {
+            let annotation = format!("call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %base, %dx.types.ResourceProperties {{ i32 {kind}, i32 1033 }})");
+            let defs = HashMap::from([("%h", annotation.as_str())]);
+            let arg = format!("call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62, %dx.types.Handle %h, %dx.types.Handle %s, float 1.0, {coords}, i32 0, {offsets}, float 2.0)");
+            assert_eq!(inactive(&arg, &defs), Some(count));
+            for used in ["float 1.0", "float 2.0", "float 0.0"] {
+                if arg.contains(used) {
+                    assert_eq!(inactive(&arg.replacen(used, "float undef", 1), &defs), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vk04_mesh_slot_requires_identity_not_just_lane_dependency() {
+        let defs = HashMap::from([
+            ("%lane", "call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96) ; flat"),
+            ("%shift", "add i32 %lane, 1"),
+        ]);
+        assert!(flat_slots(&["i32 %lane", "i32 %lane"], &defs));
+        assert!(!flat_slots(&["i32 %lane", "i32 %shift"], &defs));
+        assert!(!flat_slots(&["i32 %absent"], &defs));
+        assert!(!flat_slots(&[], &defs));
+    }
+
+    #[test]
+    fn vk04_mesh_undef_must_be_an_inactive_coordinate() {
+        let mut defs = HashMap::from([
+            ("%base", "call %dx.types.Handle @dx.op.createHandleFromHeap(i32 218, i32 1, i1 false, i1 false)"),
+            ("%h", "call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %base, %dx.types.ResourceProperties { i32 11, i32 0 })"),
+        ]);
+        let arg = "call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle %h, i32 4, i32 undef, i8 15, i32 4)";
+        let sites = HashMap::new();
+        let ok = trace(&[arg], &defs, &sites);
+        assert_eq!(ok.inactive_operands, 1);
+        assert!(!ok.unresolved);
+        for bad in [arg.replace("i32 4,", "i32 undef,"), arg.replace("undef","poison"),
+                    arg.replace("%h,", "%missing,"), arg.replace("rawBufferLoad","unexpected")] {
+            assert!(trace(&[&bad], &defs, &sites).unresolved);
+        }
+        defs.insert("%h", "call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %base, %dx.types.ResourceProperties { i32 12, i32 4 })");
+        assert!(trace(&[arg], &defs, &sites).unresolved);
     }
 
     #[test]
@@ -984,6 +1089,18 @@ fn arc_mesh_pair_translation() {
                     ).map(|u| u.index).collect();
                     println!("Arc packing {id} slot4_word0={packing:?}");
                     assert_eq!(packing.len(), 1);
+                    // Verify the actual constants and table offsets used by Probe::capture.
+                    // A matching DXIL digest alone does not check the host's user data.
+                    if env::var_os("ARC_BRIDGE_CONTRACT").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                        assert_eq!(packing.as_slice(), &[13], "packing root moved for {id}");
+                        for (slot, index) in [(0, 8), (1, 9)] {
+                            let hits = shader.user_data.iter().filter(|u|
+                                u.root == larp_shader::RootType::Table && u.slot == slot
+                                && u.dword == 0 && u.index == index).count();
+                            assert_eq!(hits, 1, "slot {slot} is not at {index} for {id}");
+                        }
+                        println!("Bridge packed layout verified {id} roots=8,9,13");
+                    }
                 }
                 arc_mesh_ssa::report(id, &ir, &definitions);
             }
@@ -1169,7 +1286,7 @@ fn arc_sun_list_b580() {
 }
 
 #[cfg(all(test, windows))]
-fn arc_create_psos(ids: &[&str]) {
+pub(super) fn arc_create_psos(ids: &[&str]) {
     use std::{env, fs, path::PathBuf, time::Instant};
     use windows::{core::Interface, Win32::Graphics::Direct3D12::ID3D12InfoQueue};
     assert!(env::var_os("LARP_SHADER_SAVE").is_none());
@@ -1230,5 +1347,81 @@ fn arc_8264_variants() {
                 println!("state {path} {} {} {}",item.key(),super::make::quad_key(&item.key()),item.graphics().unwrap().describe());
             }
         }
+    }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore = "Read only inventory. No graphics device, no title."]
+fn arc_read_only_inventory18() {
+    use std::io::Write;
+    use std::path::PathBuf;
+    let out=PathBuf::from(std::env::var_os("ARC_AUDIT_OUT").unwrap());
+    for tag in ["AKITO","CITY"] {
+        let root=PathBuf::from(std::env::var_os(format!("ARC_AUDIT_{tag}")).unwrap()).join("pipelines");
+        let b=std::fs::read(root.join(FILE)).unwrap();
+        let (records,used)=parse(&b);
+        assert_eq!(used,b.len() as u64);
+        let sh=std::fs::read(root.join(SHADERS_FILE)).unwrap();
+        let (containers,n)=parse_shaders(&sh);
+        assert_eq!(n,sh.len() as u64);
+        let mut file=std::io::BufWriter::new(std::fs::File::create(out.join(format!("{tag}-shaders.tsv"))).unwrap());
+        for (key,buf) in &containers {
+            writeln!(&mut file,"{}\t{}\t{}",key,blake3::hash(buf).to_hex(),crate::cullfirst::program_name(buf).unwrap_or("-")).unwrap();
+        }
+        let mut result=std::io::BufWriter::new(std::fs::File::create(out.join(format!("{tag}-pso.tsv"))).unwrap());
+        let mut keys=std::collections::HashSet::new();
+        let mut missing=0;
+        for r in &records {
+            let key=r.key();
+            let names=r.shaders.iter().map(|(s,h)|format!("{s}:{h}")).collect::<Vec<_>>().join(" ");
+            let bad=r.shaders.iter().filter(|(_,h)| !containers.contains_key(h)).count();
+            missing+=bad;
+            let g=r.graphics();
+            let state=g.as_ref().map(|v|v.describe().to_string()).unwrap_or_default();
+            let set=g.as_ref().map(|v|v.target_set()).unwrap_or_default();
+            assert!(!state.contains(['\n','\t']));
+            writeln!(&mut result,"{}\t{}\t{}\t{}\t{}\t{}",key,super::make::quad_key(&key),names,bad,set,state).unwrap();
+            keys.insert(key);
+        }
+        println!("{tag} registros={} únicas={} programas={} referências ausentes={missing}",records.len(),keys.len(),containers.len());
+    }
+}
+
+
+
+#[test]
+#[ignore = "Opt-in read-only replay of the two archived catalogs. No device."]
+fn arc9_replay_history() {
+    use std::path::PathBuf;
+    for (tag, expected) in [("AKITO", [88757, 12421, 2239, 1036, 3275]), ("CITY", [88495, 12335, 492, 183, 675])] {
+        let d=PathBuf::from(std::env::var_os(format!("ARC_AUDIT_{tag}")).unwrap());
+        let history=read_keys(&std::path::PathBuf::from(std::env::var_os(format!("ARC_DRAW_{tag}")).unwrap()).join(DRAWN_FILE));
+        let mut data=std::fs::read(d.join(FILE)).unwrap();
+        if tag=="CITY" {data.truncate(53939876);}
+        let (list, used)=parse(&data);
+        assert_eq!(used, data.len() as u64);
+        let mut stats=[list.len(),0,0,0,0];
+        let mut seen=HashSet::new();
+        for r in &list {
+            let mut graphics=r.graphics();
+            let stages=||r.shaders.iter().map(|(s,h)|(*s,h.as_str()));
+            let raw=super::make::key_of(stages(),graphics.as_deref());
+            if let Some(g)=graphics.as_mut().filter(|g|g.target_set().ends_with("} 55")) {
+                g.test_depth(55,40);
+                stats[1]+=1;
+            }
+            let actual=super::make::key_of(stages(),graphics.as_deref());
+            let prior=super::make::d16_history(stages(),graphics.as_deref());
+            assert!(seen.insert(actual.clone()));
+            assert_eq!(prior.as_ref().unwrap_or(&actual),&raw);
+            let hit=super::make::in_history(&history,&actual,prior.as_deref());
+            stats[2]+=usize::from(history.contains(&actual));
+            stats[3]+=usize::from(hit && !history.contains(&actual));
+            stats[4]+=usize::from(hit);
+            assert_eq!(hit,history.contains(&raw));
+        }
+        println!("{tag} counts={stats:?}");
+        assert_eq!(stats,expected);
     }
 }

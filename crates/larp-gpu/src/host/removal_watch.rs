@@ -8,6 +8,7 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 mod markers;
+pub(super) mod progress;
 pub(super) use markers::{Notes, preparing};
 
 const MAX_HISTORY: u32 = 65536;
@@ -92,6 +93,7 @@ pub(super) fn sentinel(host: &Host, completed: [u64; 2], flights: &[&Flight], li
             flights.len()
         ),
     );
+    progress::snapshot(flights);
 }
 
 // Only called after a failed XeSS execute, never on the successful path.
@@ -143,6 +145,7 @@ pub(super) fn start(host: &Host) {
     let device = host.device.clone();
     let fence = host.fences[crate::queues::GRAPHICS].clone();
     let dred = dred_hw_on();
+    progress::start(&host.device, dred);
     let watch_ranges = std::env::var_os("LARP_ARC_VA_WATCH").map_or_else(
         || cfg!(feature = "arc-dred-compute") && compute_trace(),
         |v| v == "1",
@@ -278,6 +281,9 @@ fn first_record(device: &ID3D12Device, file: &mut impl Write) -> io::Result<()> 
                 let key = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
                 let detail = markers::describe(key, ops, done as usize);
                 writeln!(file, "independent {detail}")?;
+                if shown < 2 {
+                    crate::hostmem::arc_ranges::report_related(file, &detail, done as usize)?;
+                }
             }
             shown += 1;
         }
@@ -435,4 +441,71 @@ mod tests {
         );
         std::fs::remove_file(path).unwrap();
     }
+}
+
+// The B580 reports DEVICE_REMOVED at CreateCommittedResource/Map before
+// the list reset that terminates the process. Keep the first error and
+// prevent the mapped -> upload fallback from retrying a dead device for
+// every draw. Do not infer device loss from allocation pressure or XeSS.
+#[derive(Default)]
+pub(super) struct BufferLoss(std::sync::atomic::AtomicBool);
+
+impl BufferLoss {
+    pub(super) fn stopped(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn confirm(&self, query: impl FnOnce() -> i32) -> Option<i32> {
+        if self.stopped() {
+            return None;
+        }
+        let reason = query();
+        if reason < 0 && !self.0.swap(true, Ordering::Relaxed) {
+            Some(reason)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    pub(super) fn failed(&self, device: &ID3D12Device, path: &'static str, size: u64, error: i32) {
+        if let Some(reason) = self.confirm(|| query_reason(device)) {
+            fault("buffer", reason, format_args!("path={path} bytes={size} error=0x{:08X}", error as u32));
+            tracing::error!(path, size, reason = reason as u32,
+                "Arc stopped mapped and upload allocations after confirmed device removal");
+        }
+    }
+}
+
+#[test]
+fn vk04_buffer_loss_is_per_device_and_preserves_live_fallbacks() {
+    let lost = BufferLoss::default();
+    let live = BufferLoss::default();
+    for status in [0, 1, 0] {
+        assert_eq!(lost.confirm(|| status), None);
+        assert!(!lost.stopped());
+    }
+    let hung = 0x887a0006_u32 as i32;
+    assert_eq!(lost.confirm(|| hung), Some(hung));
+    for _ in 0..19210 {
+        assert!(lost.stopped());
+        assert_eq!(lost.confirm(|| panic!("repeated device query")), None);
+    }
+    assert!(!live.stopped());
+    assert_eq!(live.confirm(|| 0), None);
+}
+
+#[test]
+fn vk04_buffer_loss_reports_only_once_across_workers() {
+    let lost = BufferLoss::default();
+    let start = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..6).map(|_| scope.spawn(|| {
+            start.wait();
+            lost.confirm(|| 0x887a0005_u32 as i32)
+        })).collect();
+        let records = workers.into_iter().filter_map(|worker| worker.join().unwrap()).count();
+        assert_eq!(records, 1);
+    });
+    assert!(lost.stopped());
 }

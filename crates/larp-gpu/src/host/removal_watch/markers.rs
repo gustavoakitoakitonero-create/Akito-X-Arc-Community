@@ -151,7 +151,7 @@ fn context(index: Option<&Index>, key: Option<usize>, ops: &[Op], done: usize) -
         }
         let clean = label
             .chars()
-            .take(512)
+            .take(864)
             .map(|c| if c.is_control() { ' ' } else { c });
         near.push((i as u32, clean.collect()));
     }

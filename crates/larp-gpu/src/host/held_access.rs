@@ -42,6 +42,17 @@ impl HeldRanges {
         self.0.push(Span { copy, kind, start, end });
     }
 
+    // Passive QA read. A matching allocation alone is insufficient. Never
+    // use a conservative overflow sentinel as evidence of a real binding.
+    pub(super) fn covers_read(&self, copy: usize, from: u64, len: u64) -> bool {
+        let Some(end) = from.checked_add(len) else { return false };
+        len != 0 && self.0.iter().rev().any(|s| {
+            s.kind == HeldAccess::Read && s.copy == copy
+                && !(s.start == 0 && s.end == usize::MAX)
+                && s.start as u64 <= from && end <= s.end as u64
+        })
+    }
+
     pub(super) fn append_to(&self, touch: &mut Touch) {
         // Touch::of joins these with non-held accesses from all lists before meet().
         for span in &self.0 {
@@ -72,6 +83,23 @@ mod tests {
             *v = crate::shadow::joined(std::mem::take(v));
         }
         t
+    }
+
+    #[test]
+    fn vk04_packed_read_must_be_covered_by_a_live_range() {
+        let mut ranges = HeldRanges::default();
+        ranges.record(7, Write, 0, 4096);
+        ranges.record(8, Read, 0, 4096);
+        ranges.record(7, Read, 32, 64);
+        ranges.record(7, Read, 96, 32);
+        ranges.record(9, Read, u64::MAX - 3, 16);
+        assert!(ranges.covers_read(7, 32, 96));
+        assert!(ranges.covers_read(7, 124, 4));
+        for (copy, start, len) in [(7,31,4),(7,125,4),(7,33,0),(9,0,4),(8,u64::MAX,4)] {
+            assert!(!ranges.covers_read(copy,start,len));
+        }
+        ranges.clear();
+        assert!(!ranges.covers_read(7, 32, 96));
     }
 
     #[test]

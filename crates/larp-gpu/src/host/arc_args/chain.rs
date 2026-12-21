@@ -7,6 +7,12 @@ use std::fmt::Write;
 
 const TRACK: u16 = 1 << 15; // HostList::clear resets the dirty word and the ID.
 
+// Only the selected XeSS and pre-overlay copy lists. A sync presentation
+// may return zero from execute_own. Use the actual native batch record.
+pub(in crate::host) fn stripe_list(list: &HostList) {
+    list.mark_dirty(TRACK);
+}
+
 fn tracked(hash: &str) -> bool {
     matches!(hash,
         "2dc602192abf6288" | "42683eebec081520" | // InitDepthPyramid3x3, CPU variant

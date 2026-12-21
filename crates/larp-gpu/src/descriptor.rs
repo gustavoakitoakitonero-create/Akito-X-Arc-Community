@@ -335,6 +335,8 @@ impl Drop for Heap {
         // Retire lookup caches with the guest. Pending lists still own the
         // backing heap and their recorded resources until their fence lands.
         if let Some(Some(host)) = self.host.get() {
+            // Keep the record allocation live until any active rebind finishes.
+            if let Some(b) = &host.bindings { b.retire(); }
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
@@ -405,6 +407,7 @@ impl RtvRecord {
         };
         // A target or depth view: of a target, in its stand-in format.
         words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
+        if dimension==3 { words[0]=crate::resource::arc_dsv(words[0]); }
         // SAFETY: both host view descriptions are 24 bytes in this layout.
         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
     }

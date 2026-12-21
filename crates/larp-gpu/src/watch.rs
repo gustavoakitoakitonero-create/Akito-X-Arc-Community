@@ -2480,14 +2480,24 @@ fn write_begins(at: usize, len: usize) {
 }
 
 /// A write of ours into title memory `[at, at + len)` is done (after
-/// [`write_begins`]): the consumers that take the bytes at their own pace
-/// are told. Each reads title memory when it acts, so told before the bytes
-/// are in, one that acts meanwhile takes them half written and nothing
-/// tells it again.
+/// [`write_begins`] or [`our_write`]): the consumers that take the bytes at
+/// their own pace are told. Each reads title memory when it acts, so told
+/// before the bytes are in, one that acts meanwhile takes them half written
+/// and nothing tells it again.
+/// Adapted from LarpCity #207 (`57493b7c5`, ExzoTikStyle / vanya890, GPL-3.0-or-later).
 fn write_told(at: usize, len: usize) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
     crate::texevents::ours(at, len);
+    // In the heap fed in the card's memory: the bytes go up to it too.
+    crate::heapfeed::layer_wrote(at, len);
+}
+
+struct NotifyAfterWrite(usize, usize);
+impl Drop for NotifyAfterWrite {
+    fn drop(&mut self) {
+        write_told(self.0, self.1);
+    }
 }
 
 /// [`writing`] and then our own write `write` into title memory `[at, at +
@@ -2511,22 +2521,17 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     crate::finals::written(at, len, true);
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
-    // Textures of the title's events (`crate::texevents`) there: what the
-    // card wrote through a view of the memory is in title memory only now,
-    // so they are counted and uploaded again, as for [`writing`].
-    crate::texevents::ours(at, len);
+    // Notify texevents and heapfeed strictly after `write()` finishes and
+    // `GUARDS` / `_stripes` are released — on both normal return and unwind —
+    // so concurrent upload drains never read stale/half-written title memory.
+    let _notify = NotifyAfterWrite(at, len);
     let end = at.saturating_add(len);
     let _stripes = lock_block_stripes(at, end);
     let mut g = guards_mut();
     open(&mut g, at, end);
     #[cfg(feature = "diagnostics")]
     unobserve(at, end);
-    let r = write();
-    drop(g);
-    drop(_stripes);
-    // In the heap fed in the card's memory: the bytes go up to it too.
-    crate::heapfeed::layer_wrote(at, len);
-    r
+    write()
 }
 
 /// Before the runtime writes title memory `[at, at + len)` (a file read into

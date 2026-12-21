@@ -1,4 +1,11 @@
-# Akito X Arc Community 02 — VODKA by skuza and contributors. Fork changes made on December 12–16, 2026.
+# Akito X ARC · Battlemage Edition 0.7.0
+
+Akito X ARC author and maintainer · [Gustavo Akito](https://github.com/gustavoakitoakitonero-create). The launcher and Windows integration build on VODKA by skuza and contributors.
+
+The integrated DX12 core is adapted from [Battlemage Unified v0.6.1-test](https://github.com/fuadaljami/battlemage-unified/tree/eee7ea918d77219ee7a24c200799e2bc60dbf796) by fuadaljami and contributors, based on larp and the work of BuxtonBolte and the community. Modifications by Akito X ARC through 21 December 2026 include SDL input integration, local pipeline cache handling, console presets and the B580 preparation and upload paths. The complete source, shaders, build scripts and upstream notices accompany the release.
+
+Open Sans and JetBrains Mono are covered by the SIL Open Font License in FONT-LICENSE.txt. See D3D12MA-LICENSE.txt and NIS-LICENSE.txt for the bundled source components. Dependency notices are in THIRD-PARTY-NOTICES.txt. Vendor runtimes are obtained separately.
+
 The following are historical upstream credits. References to other distributions do not describe the files included in this kit.
 ## License and credits
 

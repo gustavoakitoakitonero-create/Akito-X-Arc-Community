@@ -82,14 +82,20 @@ pub(crate) fn picture(n: u64) -> bool {
         return false;
     }
     let pass = admit();
-    let clock = if pass { center } else { u64::MAX };
+    // Keep the PNG gate unchanged. A precharged Stripe9332 bank may
+    // observe just the sparse events when full captures are declined.
+    let sparse = !pass && super::spare::ready();
+    let clock = if pass || sparse { center } else { u64::MAX };
     if CENTERS[slot]
         .compare_exchange(0, clock, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return false;
     }
-    if !pass {
+    super::boundary::arm(slot, &dir);
+    if sparse {
+        tracing::info!(request, n, center, "Arc stripe sparse window, PNG budget unchanged");
+    } else if !pass {
         // Keep the slot consumed but never enable its field or pictures.
 
         tracing::warn!(request, n, "Arc surface declined for headroom");

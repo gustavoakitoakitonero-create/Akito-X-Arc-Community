@@ -76,21 +76,37 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
 /// made for ([`vkd3d_host`]).
 fn entries() -> Option<&'static Path> {
-    static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
+    static ENTRIES: OnceLock<Option<PathBuf>> = OnceLock::new();
     let dir = DIR.get()?;
-    Some(
-        ENTRIES
-            .get_or_init(|| {
-                if crate::pix::capturing() {
-                    dir.join("blobs-pix")
-                } else if let Some(host) = vkd3d_host() {
-                    dir.join(format!("blobs-{host}"))
-                } else {
-                    dir.join("blobs")
-                }
-            })
-            .as_path(),
-    )
+    ENTRIES
+        .get_or_init(|| {
+            let capture = crate::pix::capturing();
+            let vulkan = crate::host::on_vkd3d();
+            let host = if vulkan && !capture { vkd3d_host() } else { None };
+            entry_path(dir, capture, vulkan, host)
+        })
+        .as_deref()
+}
+
+// Without a Vulkan driver identity keep the live PSO but never read
+// or overwrite native DirectX entries or their warm manifest.
+fn entry_path(dir: &Path, capture: bool, vulkan: bool, host: Option<&str>) -> Option<PathBuf> {
+    if capture {
+        Some(dir.join("blobs-pix"))
+    } else if vulkan {
+        host.map(|id| dir.join(format!("blobs-{id}")))
+    } else {
+        Some(dir.join("blobs"))
+    }
+}
+
+#[test]
+fn vk04_missing_vulkan_identity_never_selects_the_dx12_cache() {
+    let dir = Path::new("pipelines");
+    assert_eq!(entry_path(dir, false, false, None), Some(dir.join("blobs")));
+    assert_eq!(entry_path(dir, false, true, None), None);
+    assert_eq!(entry_path(dir, false, true, Some("1234")), Some(dir.join("blobs-1234")));
+    assert_eq!(entry_path(dir, true, true, None), Some(dir.join("blobs-pix")));
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -113,11 +129,11 @@ fn entries() -> Option<&'static Path> {
 fn vkd3d_host() -> Option<&'static str> {
     static HOST: OnceLock<Option<String>> = OnceLock::new();
     HOST.get_or_init(|| {
-        if !crate::host::on_wine() {
+        if !crate::host::on_vkd3d() {
             return None;
         }
         let Some(pso) = crate::indirect::own_pipeline() else {
-            tracing::warn!("pipeline blobs: no pipeline of ours to read the host from, the entries are in `blobs`");
+            tracing::warn!("pipeline blobs: no pipeline of ours to read the host from, disk PSO caching is disabled for this session");
             return None;
         };
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
@@ -130,7 +146,7 @@ fn vkd3d_host() -> Option<&'static str> {
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
         });
         let Some(header) = header else {
-            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`");
+            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, disk PSO caching is disabled for this session");
             return None;
         };
         // FNV-1a, 64 bits.
@@ -203,7 +219,7 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
 pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
+    if DIR.get().is_none() || !crate::host::on_vkd3d() {
         return;
     }
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
@@ -733,11 +749,11 @@ pub(crate) fn pipeline(
     ATTEMPT.set(if !replace { "absent" } else if found == "its blob damaged" { "damaged" } else { "refused" });
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(None).inspect_err(|e|tracing::warn!(name,kind,error=%e,"QA.9 PSO creation failed"))?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
-    tracing::info!(name, reason = %found, compile_ms = created.elapsed().as_millis() as u64,
+    tracing::info!(name, class = KINDS[kind], reason = %found, compile_ms = created.elapsed().as_millis() as u64,
         "pipeline created without cached blob");
     crate::host::trail(|| {
         format!(
@@ -746,7 +762,7 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    if DIR.get().is_none() {
+    if entries().is_none() {
         return Ok(pso);
     }
     // Avoid even asking the driver for an optional blob at the safety
@@ -1187,7 +1203,9 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    tracing::debug!(
+    // Preserve per-kind create/load and persistence counters in ordinary QA logs.
+    // Reuse the writer's periodic and final report, with no new flushes.
+    tracing::info!(
         at,
         loaded_with_blob = loaded,
         made_without = made,
@@ -1470,4 +1488,47 @@ mod tests {
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
     }
+}
+
+// Keep the application's cache unopened. The fixture supplies a single
+// validated entry through the same in-memory lookup as a pending write.
+// This ignored test is run by itself, with no title, dispatch or submit.
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "B580 DX12, local QA.9 shader records and own DX12 blob, isolated process"]
+fn vk04_irradiance_cached_pso() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let root = PathBuf::from(std::env::var_os("ARC_CACHE_ROOT").unwrap());
+    let name = "77c4a428ddb5ba7e5dc472623cc0c94f";
+    let id = "b58eb3ca6ee46427";
+    assert!(dir().is_none());
+    assert!(!crate::host::on_vkd3d());
+    assert_eq!(std::env::var("LARP_GRAPHICS_API").unwrap(), "dx12");
+    let folder = PathBuf::from(std::env::var_os("LARP_SHADER_REPLACE").unwrap());
+    let shader = std::fs::read(folder.join(format!("{id}.compute.dxil"))).unwrap();
+    assert_eq!(shader.len(), 45708);
+    assert_eq!(blake3::hash(&shader).to_hex().as_str(),
+        "546f27ca24aec6b68865f7b1a962bad6287175baa37bf1e7c77d48b58c55feca");
+    let path = path_of(&root.join("pipelines/blobs"), name);
+    let bytes = std::fs::read(&path).unwrap();
+    let payload = validated_payload(&bytes).expect("invalid local blob");
+    assert_eq!(payload.len(), 225153);
+    assert_eq!(blake3::hash(payload).to_hex().as_str(),
+        "62c701e7eefc9394ba55705cc0ba3ee6a7902d1657d522e9e5ef4da85a1355f2");
+    assert_eq!((LOADED.load(Relaxed), MADE.load(Relaxed)), (0, 0));
+    let mut queue = HashMap::new();
+    queue.insert(name.to_owned(), Arc::<[u8]>::from(payload));
+    let mut lock = QUEUED.lock().unwrap();
+    assert!(lock.is_none());
+    *lock = Some(queue);
+    drop(lock);
+    println!("B580 read-only DX12 id={id} key={name} shader={} cached={}", shader.len(), payload.len());
+    super::created::arc_create_psos(&[id]);
+    QUEUED.lock().unwrap().take();
+    assert!(dir().is_none());
+    assert_eq!(take_last_name().as_deref(), Some(name));
+    assert_eq!(ATTEMPT.get(), "accepted");
+    assert_eq!((LOADED.load(Relaxed), MADE.load(Relaxed)), (1, 0));
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    println!("B580 DX12 exact key accepted, loaded=1 compiled_without_blob=0, entry unchanged");
 }

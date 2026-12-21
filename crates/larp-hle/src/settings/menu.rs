@@ -982,3 +982,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(super) fn qa_change(s: &mut State, index: usize, to: Pick) {
+    change(s, index, to);
+}

@@ -116,6 +116,26 @@ fn arc_b580_common_indirect() {
 
 #[cfg(test)]
 fn stats_direct(producer: Option<bool>) {
+    stats_ordered(producer, false)
+}
+
+#[test]
+#[ignore = "isolated B580 with DX12 debug layer"]
+fn arc_b580_ordered_culling() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = super::super::TEST_VALIDATION_MESSAGES.load(Relaxed);
+    assert!(super::super::host().unwrap().messages.is_some());
+    for reverse in [false, true] {
+        for order in [false, true] {
+            println!("ordered={order}, reverse={reverse}");
+            stats_ordered(Some(reverse), order);
+        }
+    }
+    assert_eq!(super::super::TEST_VALIDATION_MESSAGES.load(Relaxed), before);
+}
+
+#[cfg(test)]
+fn stats_ordered(producer: Option<bool>, order: bool) {
     use super::super::{PLANE_CORNERS, compile, host, root_signature_from_params};
     use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -208,7 +228,9 @@ fn stats_direct(producer: Option<bool>) {
             cmd.SetComputeRootSignature(&cs_root);
             cmd.SetPipelineState(&cs);
             cmd.SetComputeRootUnorderedAccessView(0, args.GetGPUVirtualAddress());
+            crate::cullfirst::ordered(&list, order, false, false);
             cmd.Dispatch(1, 1, 1);
+            crate::cullfirst::ordered(&list, order, false, true);
             crate::barriers::Batch::test_common_pair(&list.list7, reverse);
             cmd.SetPipelineState(&pso);
             producer_objects = Some((cs, cs_root));

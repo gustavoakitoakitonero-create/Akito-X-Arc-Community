@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { arcLabel, arcPreset, discreteArc } from '../src/arc.ts'
+import { arcLabel, arcPreset, arcVisibility, discreteArc } from '../src/arc.ts'
 
 const b580 = { intelArc: true, vendorId: 0x8086, deviceId: 0xe20b, gpu: null }
 
@@ -29,4 +29,14 @@ test('each preset selects XeSS and starts without generated frames', () => {
     assert.equal(settings.reflex, 'off')
     assert.equal(settings.ray_reconstruction, 'off')
   }
+})
+
+test('B580 visibility changes only the named baseline, independent of console and API', () => {
+  const { launch, picture } = arcVisibility()
+  assert.deepEqual(launch, { resolution: '1920x1080', rt: 'hardware', asyncCompute: false })
+  assert.deepEqual(picture, {
+    ...arcPreset('balanced'), tree_quality: 'medium', global_illumination_quality: 'ultra',
+    taa: '0', frame_generation: 'off', lod_scale: 'default', draw_scale: 'default',
+    imposter_quality: 'default', grass_lod: 'default', small_cull_threshold: 'default',
+  })
 })

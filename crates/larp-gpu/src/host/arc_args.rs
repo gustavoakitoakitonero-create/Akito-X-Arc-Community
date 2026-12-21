@@ -106,7 +106,7 @@ fn fits(offset: u64, bytes: u64, width: u64) -> bool {
     offset.is_multiple_of(4) && offset.checked_add(bytes).is_some_and(|end| end <= width)
 }
 
-fn valid((buf, at): (&ID3D12Resource, u64), size: u64) -> bool {
+pub(crate) fn valid((buf, at): (&ID3D12Resource, u64), size: u64) -> bool {
     // SAFETY: live buffer used by the immediately following ExecuteIndirect.
     fits(at, size, unsafe { buf.GetDesc() }.Width)
 }

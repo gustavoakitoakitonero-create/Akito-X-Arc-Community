@@ -59,7 +59,7 @@ impl Previous {
 static MV: Previous = Previous::empty();
 static Z: Previous = Previous::empty();
 
-pub(super) fn remember(d: &crate::xess::Dispatch, motion: &ID3D12Resource, z: &ID3D12Resource) {
+pub(in crate::arc_bench::scene::rgb) fn remember(d: &crate::xess::Dispatch, motion: &ID3D12Resource, z: &ID3D12Resource) {
     MV.set(d.vectors, motion);
     Z.set(d.depth, z);
 }
@@ -186,6 +186,12 @@ pub(crate) fn compute(list: &HostList, p: &HostPipeline, window: u64, owner: usi
     record(list, p, window, "motion_uav", owner, None);
 }
 
+// Resolve again from the live binding when a draw was actually sampled.
+// Pairing also requires the same depth owner at the matching XeSS input.
+pub(super) fn depth_owner(depth: usize) -> Option<usize> {
+    Z.matches(depth)
+}
+
 pub(super) fn graphics(
     list: &HostList,
     p: &HostPipeline,
@@ -206,8 +212,9 @@ pub(super) fn graphics(
     None
 }
 
-// Packed files are exclusively 1280 x 720 plane 0, little endian, no padding.
+// Export only active bytes of plane 0. The old 720p layout remains unchanged.
 // Reject any unexpected format or stride rather than exporting adjacent memory.
+#[cfg(test)]
 fn bytes(format: i32, footprint: i32, width: u32, height: u32, row: u32) -> Option<usize> {
     let stride = match (format, footprint) {
         (19, 39) | (34, 34) => 4,
@@ -217,11 +224,24 @@ fn bytes(format: i32, footprint: i32, width: u32, height: u32, row: u32) -> Opti
     (width == 1280 && height == 720 && row == 1280 * stride).then_some(720 * 1280 * stride as usize)
 }
 pub(super) fn write(plane: &Plane, out: &mut impl Write) -> io::Result<usize> {
+    write_region(plane, out, false)
+}
+
+pub(super) fn write_region(plane: &Plane, out: &mut impl Write, depth_rows: bool) -> io::Result<usize> {
     let l = &plane.layout;
     let fp = l.fp.Footprint;
-    let n = bytes(plane.format, fp.Format.0, fp.Width, fp.Height, fp.RowPitch)
-        .filter(|&n| l.whole && l.fp.Offset == 0 && fp.Depth == 1 && n == l.bytes)
+    let scan = super::scan::Scan::new(fp.Width.into(), fp.Height).ok_or(io::ErrorKind::InvalidData)?;
+    let (row,n) = scan.packed(plane.format, fp.Format.0, fp.RowPitch, l.bytes)
+        .filter(|_| l.whole && l.fp.Offset == 0 && fp.Depth == 1)
         .ok_or(io::ErrorKind::InvalidData)?;
+    let selected = if depth_rows {
+        if plane.format != 19 || fp.Format.0 != 39 || l.stride != 4 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Some(scan.depth_rows(fp.RowPitch, l.bytes).ok_or(io::ErrorKind::InvalidData)?)
+    } else {
+        None
+    };
     // SAFETY: the owning list's fence has completed. The copy fills the
     // entire one-plane footprint, and no CPU pointer escapes the mapping.
     unsafe {
@@ -233,10 +253,38 @@ pub(super) fn write(plane: &Plane, out: &mut impl Write) -> io::Result<usize> {
         let r = if ptr.is_null() {
             Err(io::ErrorKind::UnexpectedEof.into())
         } else {
-            out.write_all(std::slice::from_raw_parts(ptr.cast::<u8>(), n))
+            // Do not form a slice over alignment bytes. The last row may
+            // end exactly at the allocation boundary.
+            let count = selected.as_ref().map_or(fp.Height as usize, |rows| rows.len());
+            (0..count).try_for_each(|y| {
+                let (offset, len) = selected.as_ref().map_or((y * fp.RowPitch as usize, row), |rows| rows[y]);
+                let start = ptr.cast::<u8>().add(offset);
+                out.write_all(std::slice::from_raw_parts(start, len))
+            })
         };
         plane.dest.Unmap(0, Some(&D3D12_RANGE::default()));
-        r.map(|_| n)
+        r.map(|_| if depth_rows { 4 * super::scan::Scan::WORDS } else { row * fp.Height as usize })
+    }
+}
+// A reserved depth slot already contains plane 0. Keep the seven rows
+// synchronized with the sparse motion input even below the full-dump gate.
+// No new GPU work, upload allocation, wait or change to the lease lifetime.
+pub(super) fn reserved_depth(s: &Sample, list: u64) {
+    static FILES: AtomicUsize = AtomicUsize::new(0);
+    let p = &s.source;
+    if s.pair == 0 || p.owner == 0 || p.format != 19 || !p.layout.whole
+        || !super::bridge::v3() || !super::bridge::on() {
+        return;
+    }
+    let Some(dir) = crate::capture::folder() else { return };
+    if FILES.fetch_add(1, Relaxed) >= 96 { return; }
+    let fp = p.layout.fp.Footprint;
+    let name = format!("bridge3-depth-{}x{}-{}-{list}-{}.bin", fp.Width, fp.Height, s.pair, p.owner);
+    let result = std::fs::File::create_new(dir.join(&name))
+        .and_then(|mut file| write_region(p, &mut file, true));
+    match result {
+        Ok(bytes) => tracing::info!(list, pair=s.pair, owner=p.owner, bytes, file=%name, "Arc bridge depth"),
+        Err(e) => tracing::warn!(list, pair=s.pair, error=%e, "Arc bridge depth unavailable"),
     }
 }
 pub(super) fn landed(s: &Sample, list: u64) {

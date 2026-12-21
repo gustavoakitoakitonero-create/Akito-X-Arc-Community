@@ -835,11 +835,34 @@ pub(crate) struct View {
     pub(crate) aspect: f32,
 }
 
+/// Called only for a recorded XeSS bridge sample on the title thread.
+/// Do not advance the frame generator's history or request GPU copies.
+pub(crate) fn arc_bridge_camera(list: u64, window: u64, pair: u64, d: &Dispatched) {
+    let Some(camera) = CAMERA_SOURCE.get().and_then(|read| read()) else {
+        tracing::info!(list, window, pair, reason = "no_source", "Arc bridge camera unavailable");
+        return;
+    };
+    let Some(view) = View::checked(&camera, d.planes, d.fov, d.depth_inverted) else {
+        tracing::info!(list, window, pair, reason = "invalid_view", "Arc bridge camera unavailable");
+        return;
+    };
+    tracing::info!(list, window, pair, camera = ?view.to_world, near = view.near, far = view.far,
+        fov = view.fov, aspect = view.aspect, inverted = d.depth_inverted, jittered = d.vectors_jittered,
+        output = d.vectors_at_output, "Arc bridge camera");
+}
+
 impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::checked(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    fn checked(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, inverted: bool) -> Option<View> {
+        if !planes.iter().all(|v| v.is_finite()) || !dispatch_fov.is_finite() {
+            return None;
+        }
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -862,9 +885,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -883,7 +906,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -2099,6 +2122,33 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
+
+    #[test]
+    fn vk04_bridge_camera_checks_projection_before_reprojection() {
+        use super::{Camera, View};
+        let mut c = Camera {
+            matrix: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
+            near: 1., far: 101., fov_degrees: 90., aspect: 1.,
+        };
+        let fov = std::f32::consts::FRAC_PI_2;
+        let view = |c: &Camera| View::checked(c, [101., 1.], fov, true);
+        let prev = view(&c).unwrap();
+        c.matrix[3][0] = 1.;
+        let current = view(&c).unwrap();
+        let reprojection = current.clip_to_clip_of(&prev);
+        // Two units in front of the camera, reversed Z = 0.495.
+        let x = 0.495 * reprojection[2][0] + reprojection[3][0];
+        assert!((x - 0.5).abs() < 1e-6);
+        assert!(View::checked(&c, [1., 101.], fov, false).is_some());
+        assert!(View::checked(&c, [1., 99.], fov, false).is_none());
+        assert!(View::checked(&c, [1., 101.], 1., false).is_none());
+        assert!(View::checked(&c, [1., 101.], f32::INFINITY, true).is_none());
+        c.matrix[1] = c.matrix[0];
+        assert!(view(&c).is_none());
+        c.matrix[1] = [0., 1., 0., 0.];
+        c.matrix[3][2] = f32::NAN;
+        assert!(view(&c).is_none());
+    }
 
     #[test]
     fn input_copy_pool_uses_only_idle_slots() {

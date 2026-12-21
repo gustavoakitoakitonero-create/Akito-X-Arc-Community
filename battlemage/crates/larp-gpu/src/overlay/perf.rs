@@ -1,0 +1,904 @@
+//! The performance HUD, painted on the 32-bit RGBA vector canvas ([`super::painted`]):
+//! F9 (`larp_hle`'s gameinput) cycles through five states: `Minimal` (obsidian glass pill),
+//! `Bar` (MangoHud / Steam-Deck horizontal strip docked centered at top or bottom),
+//! `Normal` (modern telemetry card with filled-area frame-time graph, 2-column pacing grid,
+//! and segmented VRAM bar), `Dev` (structured 2-column engineering dashboard with D3D12MA
+//! memory pool bars), and `Off`. Shown from the start with `LARP_PERF_OVERLAY`
+//! (`minimal`/`mini`/`small`, `bar`/`strip`/`horizontal`, `normal`/`medium`/`1`, or
+//! `dev`/`full`/`detailed`). The settings menu, in the middle, shows beside it.
+//!
+//! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown,
+//! each of the title's frames at the host's present notes its time ([`frame`]), and four times
+//! a second (or immediately on `F9` / `F10` style change) a lightweight snapshot is handed to
+//! the background painting thread; no lock of the submission path is taken.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// The panel's preset: off, minimal, horizontal bar, normal or dev.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Size {
+    Off = 0,
+    Minimal = 1,
+    Bar = 2,
+    Normal = 3,
+    Dev = 4,
+}
+
+impl Size {
+    pub fn of(n: u32) -> Size {
+        match n % 5 {
+            1 => Size::Minimal,
+            2 => Size::Bar,
+            3 => Size::Normal,
+            4 => Size::Dev,
+            _ => Size::Off,
+        }
+    }
+
+    /// Parses an overlay preset name from `LARP_PERF_OVERLAY` or `menu_style.ini`,
+    /// preserving backwards compatibility with legacy `mini`/`small`/`medium`/`1` values.
+    pub fn parse(raw: &str) -> Size {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" => Size::Off,
+            "minimal" | "mini" | "small" => Size::Minimal,
+            "bar" | "strip" | "horizontal" => Size::Bar,
+            "normal" | "medium" | "1" => Size::Normal,
+            "dev" | "full" | "detailed" => Size::Dev,
+            _ => Size::Normal,
+        }
+    }
+}
+
+/// Presses of F9 so far (the preset is this modulo 5, [`Size::of`]), with the environment's start
+/// preset; [`UNREAD`] until the environment was read.
+static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
+const UNREAD: u32 = u32::MAX;
+
+/// [`TOGGLES`], read from the environment the first time.
+fn toggles() -> u32 {
+    let t = TOGGLES.load(Ordering::Acquire);
+    if t != UNREAD {
+        return t;
+    }
+    let start = Size::parse(&std::env::var("LARP_PERF_OVERLAY").unwrap_or_default());
+    let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
+    TOGGLES.load(Ordering::Acquire)
+}
+
+/// The panel's size now.
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+/// Lightweight live telemetry snapshot for the F10 header pill:
+/// `(fps_1s, vram_used_and_budget_bytes)`. Only reads the frame-time ring
+/// and current DXGI memory query when the F10 menu builds a frame.
+pub fn live_summary() -> (Option<f64>, Option<(u64, u64)>) {
+    let fps = ring_stats().fps_1s;
+    let vram = crate::host::host()
+        .and_then(|h| h.video_memory_groups())
+        .map(|g| (g[0][1], g[0][0]));
+    (fps, vram)
+}
+
+/// Full live telemetry and adapter metadata for the F10 header capsule and
+/// VRAM guardrails. Reads atomics/memory query only when F10 rebuilds a view.
+#[derive(Clone, Debug, Default)]
+pub struct LiveTelemetry {
+    pub fps: Option<f64>,
+    pub gpu_busy: Option<f32>,
+    pub vram_used: u64,
+    pub vram_budget: u64,
+    pub shared_used: u64,
+    pub dedicated_bytes: u64,
+    pub adapter_name: Option<String>,
+    pub is_intel: bool,
+}
+
+/// Captures [`LiveTelemetry`] for the F10 settings menu.
+pub fn live_telemetry() -> LiveTelemetry {
+    let fps = ring_stats().fps_1s;
+    let busy_raw = f32::from_bits(BUSY.load(Ordering::Relaxed));
+    let gpu_busy = (!busy_raw.is_nan()).then_some(busy_raw.clamp(0.0, 100.0));
+    let (vram_used, vram_budget, shared_used, dedicated_bytes) = crate::host::host()
+        .map(|h| {
+            let g = h.video_memory_groups();
+            let ded = h.adapter_memory();
+            match g {
+                Some(groups) => (groups[0][1], groups[0][0], groups[1][1], ded),
+                None => (0, 0, 0, ded),
+            }
+        })
+        .unwrap_or((0, 0, 0, 0));
+    let (adapter_name, _) = crate::host::adapter_info();
+    let is_intel = crate::host::is_intel() || crate::host::is_intel_vendor();
+    LiveTelemetry {
+        fps,
+        gpu_busy,
+        vram_used,
+        vram_budget,
+        shared_used,
+        dedicated_bytes,
+        adapter_name,
+        is_intel,
+    }
+}
+
+/// Whether F9 is held, as last seen.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// F9 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
+pub fn key(held: bool) {
+    if HELD.swap(held, Ordering::AcqRel) != held && held {
+        toggle();
+    }
+}
+
+/// F9 read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
+/// poll its input at every moment (at the start, while it loads), and a press then was lost. (A
+/// press is held for longer than that, and the queries are system calls: not made at each present.)
+fn poll_key() {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    if last != 0 && now - last < POLL_EVERY_MS {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: plain queries of the foreground window and the key's state.
+    let ours = unsafe {
+        let window = GetForegroundWindow();
+        !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id()
+    };
+    if ours {
+        // SAFETY: as above.
+        key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+        // SAFETY: as above.
+        crate::capture::snapshot_key(unsafe { GetAsyncKeyState(0x7B) } as u16 & 0x8000 != 0);
+    }
+}
+
+/// The time between two readings of F9 by [`poll_key`].
+const POLL_EVERY_MS: u64 = 50;
+
+/// The next preset: off -> minimal -> bar -> normal -> dev -> off.
+pub fn toggle() {
+    toggles();
+    // Under the sampler's lock, so that a panel being made as it is hidden
+    // is not shown after.
+    let _sampler = sampler::lock();
+    let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
+    if now == Size::Off {
+        super::hide_corner();
+    }
+    super::painted::sized(now);
+}
+
+/// Shows the panel at `size` from now on (the settings menu): as F9 would after enough presses.
+pub fn set_size(size: Size) {
+    toggles();
+    let _sampler = sampler::lock();
+    let t = TOGGLES.load(Ordering::Acquire);
+    let ahead = (size as u32 + 5 - t % 5) % 5;
+    if ahead == 0 {
+        return;
+    }
+    TOGGLES.fetch_add(ahead, Ordering::AcqRel);
+    if size == Size::Off {
+        super::hide_corner();
+    }
+    super::painted::sized(size);
+}
+
+/// Sessions of the panel so far: one more each time it shows after being off, so that its history
+/// starts anew then but not from preset to preset.
+fn session(t: u32) -> u32 {
+    // Each round of five presses is one session; the start preset counts as the first round's.
+    t / 5
+}
+
+/// Pure frame-generation readout for the overlay: frames shown for each of the
+/// title's (`0`: off), backend name, whether it is AMD's (one added to each),
+/// and whether a proxy swap chain (`xefg` / `slfg`) presents the generated
+/// frames itself (our `Present()` calls then count only the title's).
+pub(super) fn generation_from(
+    xefg_presents: bool,
+    xefg_shown: u32,
+    slfg_live: bool,
+    slfg_shown: u32,
+    dlssfg: Option<(crate::dlssfg::Generator, u32)>,
+) -> (u32, &'static str, bool, bool) {
+    if xefg_presents {
+        return if xefg_shown > 1 { (xefg_shown, "XeSS", false, true) } else { (0, "", false, true) };
+    }
+    if slfg_live {
+        return if slfg_shown > 1 { (slfg_shown, "DLSS", false, true) } else { (0, "", false, true) };
+    }
+    match dlssfg {
+        Some((g, each)) => (
+            each + 1,
+            g.name(),
+            matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
+            false,
+        ),
+        None => (0, "", false, false),
+    }
+}
+
+/// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
+/// AMD's (one added to each), and whether a proxy swap chain (`xefg` / `slfg`) presents the
+/// generated frames (our presents then count only the title's).
+pub(crate) fn generation() -> (u32, &'static str, bool, bool) {
+    generation_from(
+        crate::xefg::presents(),
+        crate::xefg::shown_per_frame(),
+        crate::slfg::live(),
+        crate::slfg::shown_per_frame(),
+        crate::dlssfg::running().map(|g| (g, crate::dlssfg::generated_each())),
+    )
+}
+
+/// Swap chain presents so far, on either path (the title's frames, and
+/// frame generation's own with them).
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// A swap chain present was made.
+pub(crate) fn presented() {
+    PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The frame line's figures of its last second, as f32 bits (NaN before
+/// the first): the card's busy share in percent (NaN too while it is not
+/// known), and the megabytes of title memory a frame copied.
+static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
+static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The frame line's figures of the second just counted (`host`'s meter).
+pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
+    BUSY.store(
+        (busy_percent.unwrap_or(f64::NAN) as f32).to_bits(),
+        Ordering::Relaxed,
+    );
+    COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
+}
+
+pub(crate) use sampler::{PanelInput, PanelOpts, VramInfo, frame};
+
+/// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
+/// panels use the mean duration of the slowest fraction of title frames.
+/// Sums use `f64` so long sessions never drift.
+pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+    let count = times.len();
+    if count < 100 {
+        return None;
+    }
+    let mut samples: Vec<_> = times.collect();
+    let one = count.div_ceil(100);
+    let tenth = count.div_ceil(1000);
+    let descending = |a: &f32, b: &f32| b.total_cmp(a);
+    samples.select_nth_unstable_by(one - 1, descending);
+    let tail = &mut samples[..one];
+    tail.sort_unstable_by(descending);
+    let sum1: f64 = tail.iter().map(|&v| f64::from(v)).sum();
+    let sum01: f64 = tail[..tenth].iter().map(|&v| f64::from(v)).sum();
+    Some([(sum1 / one as f64) as f32, (sum01 / tenth as f64) as f32, tail[0]])
+}
+
+/// Lock-free title frame-time ring (16 KiB BSS, zero locks/allocs on present).
+/// Updated on every [`frame`] call even while F9 is `Off` or `Small`.
+const RING: usize = 4096;
+static FRAME_MS: [AtomicU32; RING] = [const { AtomicU32::new(0) }; RING];
+static HEAD: AtomicU64 = AtomicU64::new(0);
+static LAST_NS: AtomicU64 = AtomicU64::new(0);
+
+const TARGET_30_MS: f64 = 34.48;
+const TARGET_60_MS: f64 = 17.24;
+const RING_WINDOW_MS: f64 = 60_000.0;
+const RING_RATE_MS: f64 = 1_000.0;
+
+/// Records one title frame's elapsed time (ms) into the lock-free ring.
+fn record_ring() {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now_ns = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1;
+    let prev = LAST_NS.swap(now_ns, Ordering::AcqRel);
+    if prev == 0 || now_ns <= prev {
+        return;
+    }
+    let ms = (now_ns - prev) as f64 / 1_000_000.0;
+    if !(ms.is_finite() && ms > 0.0) {
+        return;
+    }
+    let slot = HEAD.load(Ordering::Relaxed);
+    FRAME_MS[(slot as usize) & (RING - 1)].store((ms as f32).to_bits(), Ordering::Relaxed);
+    HEAD.store(slot + 1, Ordering::Release);
+}
+
+/// Reads the newest up to `RING` valid frame times (ms), newest first.
+pub(super) fn read_ring_newest_first() -> Vec<f32> {
+    let head = HEAD.load(Ordering::Acquire);
+    let n = (head as usize).min(RING);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let idx = head.wrapping_sub(1 + i as u64) as usize & (RING - 1);
+        let bits = FRAME_MS[idx].load(Ordering::Relaxed);
+        if bits == 0 {
+            continue;
+        }
+        let ms = f32::from_bits(bits);
+        if ms.is_finite() && ms > 0.0 {
+            out.push(ms);
+        }
+    }
+    out
+}
+
+/// Summary computed from up to 60 s (`<= 4096` frames) of the lock-free ring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RingStats {
+    pub(crate) count: usize,
+    pub(crate) window_ms: f64,
+    pub(crate) fps_1s: Option<f64>,
+    pub(crate) frame_ms_1s: Option<f64>,
+    pub(crate) lows: Option<[f32; 3]>,
+    pub(crate) held_30_pct: Option<f64>,
+    pub(crate) held_60_pct: Option<f64>,
+    pub(crate) hitches: usize,
+    pub(crate) hitch_threshold_ms: Option<f64>,
+}
+
+impl RingStats {
+    pub(crate) fn window_seconds(&self) -> u32 {
+        if self.count == 0 || self.window_ms <= 0.0 {
+            0
+        } else {
+            (self.window_ms / 1000.0).round().max(1.0) as u32
+        }
+    }
+
+    pub(crate) fn low_1_ms(&self) -> Option<f32> {
+        self.lows.map(|l| l[0])
+    }
+
+    pub(crate) fn low_01_ms(&self) -> Option<f32> {
+        (self.count >= 1000).then(|| self.lows.map(|l| l[1])).flatten()
+    }
+
+    pub(crate) fn worst_ms(&self) -> Option<f32> {
+        self.lows.map(|l| l[2])
+    }
+}
+
+/// Pure telemetry aggregator scanning `newest_first` frame times (ms) up to 60 s
+/// (`<= RING` samples).
+pub(crate) fn compute_ring_stats(newest_first: impl IntoIterator<Item = f32>) -> RingStats {
+    let mut samples = Vec::new();
+    let mut window_ms = 0.0f64;
+    let mut n_1s = 0usize;
+    let mut sum_1s = 0.0f64;
+    let mut held_30_ms = 0.0f64;
+    let mut held_60_ms = 0.0f64;
+
+    for ms in newest_first.into_iter().take(RING) {
+        if !(ms.is_finite() && ms > 0.0) {
+            continue;
+        }
+        if !samples.is_empty() && window_ms >= RING_WINDOW_MS {
+            break;
+        }
+        let ms64 = f64::from(ms);
+        if sum_1s < RING_RATE_MS {
+            n_1s += 1;
+            sum_1s += ms64;
+        }
+        window_ms += ms64;
+        if ms64 <= TARGET_30_MS {
+            held_30_ms += ms64;
+        }
+        if ms64 <= TARGET_60_MS {
+            held_60_ms += ms64;
+        }
+        samples.push(ms);
+    }
+
+    let count = samples.len();
+    let (fps_1s, frame_ms_1s) = if n_1s > 0 && sum_1s > 0.0 {
+        (Some(n_1s as f64 * 1000.0 / sum_1s), Some(sum_1s / n_1s as f64))
+    } else {
+        (None, None)
+    };
+    let lows = frame_lows(samples.iter().copied());
+    let (held_30_pct, held_60_pct) = if count >= 10 && window_ms > 0.0 {
+        (
+            Some((held_30_ms / window_ms * 100.0).clamp(0.0, 100.0)),
+            Some((held_60_ms / window_ms * 100.0).clamp(0.0, 100.0)),
+        )
+    } else {
+        (None, None)
+    };
+    let (hitches, hitch_threshold_ms) = if count > 0 {
+        let mut sorted = samples;
+        sorted.sort_unstable_by(f32::total_cmp);
+        let median = f64::from(sorted[sorted.len() / 2]);
+        let threshold = (1.5 * median).max(25.0);
+        let count_hitches = sorted.iter().filter(|&&ms| f64::from(ms) > threshold).count();
+        (count_hitches, Some(threshold))
+    } else {
+        (0, None)
+    };
+
+    RingStats {
+        count,
+        window_ms,
+        fps_1s,
+        frame_ms_1s,
+        lows,
+        held_30_pct,
+        held_60_pct,
+        hitches,
+        hitch_threshold_ms,
+    }
+}
+
+/// Snapshot of the last up to 60 s (`<= 4096` frames) from the lock-free ring.
+pub(crate) fn ring_stats() -> RingStats {
+    compute_ring_stats(read_ring_newest_first())
+}
+
+/// Explicit honest FG status line formatting helper (kept tested for regression coverage).
+#[cfg(test)]
+pub(super) fn fg_status_line(each: u32, backend: &str, title_fps: Option<f64>) -> Option<String> {
+    if each <= 1 {
+        return None;
+    }
+    let real = title_fps.map_or_else(|| "-".to_owned(), |fps| format!("{fps:.0}"));
+    Some(format!("Real {real} · Shown {each}x ({backend}, framesPresented)"))
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    #[test]
+    fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
+        for n in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600] {
+            let mut times: Vec<_> = (0..n).map(|i| (i * 37 % 53 + 5) as f32).collect();
+            let got = frame_lows(times.iter().copied());
+            if n < 100 {
+                assert_eq!(got, None);
+                continue;
+            }
+            times.sort_by(|a, b| b.total_cmp(a));
+            let mean = |k: usize| (times[..k].iter().map(|&v| f64::from(v)).sum::<f64>() / k as f64) as f32;
+            assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
+        }
+    }
+
+    #[test]
+    fn target_held_requires_ten_frames_and_is_time_weighted() {
+        let small = compute_ring_stats(vec![16.0; 9]);
+        assert_eq!(small.held_30_pct, None);
+        assert_eq!(small.held_60_pct, None);
+
+        // 9 frames at 10.0 ms (90 ms total, <= 17.24 and <= 34.48) + 1 frame at 110.0 ms (> 34.48)
+        // Total window = 200.0 ms -> time-weighted held = 90 / 200 = 45.0% (NOT 90% frame-count!).
+        let mut samples = vec![10.0f32; 9];
+        samples.push(110.0);
+        let stats = compute_ring_stats(samples);
+        assert!((stats.held_30_pct.unwrap() - 45.0).abs() < 1e-6);
+        assert!((stats.held_60_pct.unwrap() - 45.0).abs() < 1e-6);
+        // Median is 10.0 ms -> threshold = max(15.0, 25.0) = 25.0 -> 1 hitch (110.0 ms).
+        assert_eq!(stats.hitches, 1);
+
+        // 10 frames at 20.0 ms -> <= 34.48 (100% 30 fps) and > 17.24 (0% 60 fps), 0 hitches.
+        let stats30 = compute_ring_stats(vec![20.0; 10]);
+        assert!((stats30.held_30_pct.unwrap() - 100.0).abs() < 1e-6);
+        assert!((stats30.held_60_pct.unwrap() - 0.0).abs() < 1e-6);
+        assert_eq!(stats30.hitches, 0);
+    }
+
+    #[test]
+    fn ring_stats_caps_at_sixty_seconds_and_ring_size() {
+        // 5000 frames of 10 ms = 50 s, but capped at RING (4096) frames = 40.96 s.
+        let capped_ring = compute_ring_stats(vec![10.0; 5000]);
+        assert_eq!(capped_ring.count, RING);
+
+        // 1000 frames of 100 ms = 100 s, capped at 60 s (600 frames).
+        let capped_time = compute_ring_stats(vec![100.0; 1000]);
+        assert_eq!(capped_time.count, 600);
+        assert!((capped_time.window_ms - 60_000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hitch_threshold_uses_max_of_1_5x_median_and_25ms() {
+        // Median = 10 ms -> threshold = 25 ms (so 20 ms is NOT a hitch, 26 ms IS a hitch).
+        let mut s1 = vec![10.0f32; 18];
+        s1.push(20.0);
+        s1.push(26.0);
+        assert_eq!(compute_ring_stats(s1).hitches, 1);
+
+        // Median = 30 ms -> threshold = 45 ms (so 40 ms is NOT a hitch, 46 ms IS a hitch).
+        let mut s2 = vec![30.0f32; 18];
+        s2.push(40.0);
+        s2.push(46.0);
+        assert_eq!(compute_ring_stats(s2).hitches, 1);
+    }
+
+    #[test]
+    fn fg_status_line_omits_when_not_generating() {
+        assert_eq!(fg_status_line(0, "", Some(60.0)), None);
+        assert_eq!(fg_status_line(1, "XeSS", Some(60.0)), None);
+        assert_eq!(
+            fg_status_line(2, "XeSS", Some(60.0)).as_deref(),
+            Some("Real 60 · Shown 2x (XeSS, framesPresented)")
+        );
+    }
+
+    #[test]
+    fn size_cycles_five_states_and_parses_legacy_aliases() {
+        assert_eq!(Size::of(0), Size::Off);
+        assert_eq!(Size::of(1), Size::Minimal);
+        assert_eq!(Size::of(2), Size::Bar);
+        assert_eq!(Size::of(3), Size::Normal);
+        assert_eq!(Size::of(4), Size::Dev);
+        assert_eq!(Size::of(5), Size::Off);
+
+        assert_eq!(Size::parse(""), Size::Off);
+        assert_eq!(Size::parse("0"), Size::Off);
+        assert_eq!(Size::parse("off"), Size::Off);
+        assert_eq!(Size::parse("mini"), Size::Minimal);
+        assert_eq!(Size::parse("small"), Size::Minimal);
+        assert_eq!(Size::parse("minimal"), Size::Minimal);
+        assert_eq!(Size::parse("bar"), Size::Bar);
+        assert_eq!(Size::parse("strip"), Size::Bar);
+        assert_eq!(Size::parse("horizontal"), Size::Bar);
+        assert_eq!(Size::parse("1"), Size::Normal);
+        assert_eq!(Size::parse("medium"), Size::Normal);
+        assert_eq!(Size::parse("normal"), Size::Normal);
+        assert_eq!(Size::parse("dev"), Size::Dev);
+        assert_eq!(Size::parse("full"), Size::Dev);
+        assert_eq!(Size::parse("detailed"), Size::Dev);
+    }
+
+    #[test]
+    fn zero_one_percent_low_waits_for_1000_samples_while_one_percent_starts_at_100() {
+        let s99 = compute_ring_stats(vec![16.0; 99]);
+        assert_eq!(s99.low_1_ms(), None);
+        assert_eq!(s99.low_01_ms(), None);
+        assert_eq!(s99.worst_ms(), None);
+
+        let s100 = compute_ring_stats(vec![16.0; 100]);
+        assert!(s100.low_1_ms().is_some());
+        assert_eq!(s100.low_01_ms(), None);
+        assert!(s100.worst_ms().is_some());
+
+        let s999 = compute_ring_stats(vec![16.0; 999]);
+        assert!(s999.low_1_ms().is_some());
+        assert_eq!(s999.low_01_ms(), None);
+
+        let s1000 = compute_ring_stats(vec![16.0; 1000]);
+        assert!(s1000.low_1_ms().is_some());
+        assert!(s1000.low_01_ms().is_some());
+    }
+
+    #[test]
+    fn ring_stats_exposes_hitch_threshold_and_window_seconds() {
+        let empty = compute_ring_stats(std::iter::empty());
+        assert_eq!(empty.hitch_threshold_ms, None);
+        assert_eq!(empty.window_seconds(), 0);
+
+        let mut samples = vec![10.0f32; 99];
+        samples.push(30.0);
+        let stats = compute_ring_stats(samples);
+        assert_eq!(stats.hitch_threshold_ms, Some(25.0));
+        assert_eq!(stats.hitches, 1);
+        assert_eq!(stats.window_seconds(), 1);
+
+        let full = compute_ring_stats(vec![100.0f32; 600]);
+        assert_eq!(full.window_seconds(), 60);
+    }
+
+    #[test]
+    fn compute_shown_fps_distinguishes_proxy_and_present_rate_and_warmup() {
+        use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
+
+        let mut q = VecDeque::new();
+        assert_eq!(sampler::compute_shown_fps(false, 2, Some(60.0), &q), None);
+
+        let t0 = Instant::now();
+        q.push_back((t0, 100));
+        // Single sample (warm-up / post-backend-transition): must return None (dash).
+        assert_eq!(sampler::compute_shown_fps(false, 2, Some(60.0), &q), None);
+
+        q.push_back((t0 + Duration::from_secs(1), 218));
+        let rate = sampler::compute_shown_fps(false, 2, Some(60.0), &q).unwrap();
+        assert!((rate - 118.0).abs() < 1e-6);
+
+        // Proxy uses title_fps * fg_each; None during warm-up if title_fps is None.
+        assert_eq!(sampler::compute_shown_fps(true, 2, None, &q), None);
+        assert_eq!(sampler::compute_shown_fps(true, 2, Some(60.0), &q), Some(120.0));
+        assert_eq!(sampler::compute_shown_fps(true, 1, Some(60.0), &q), None);
+    }
+}
+
+mod sampler {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    use super::super::painted::{self, HudFrame};
+    use super::super::panels::{self, Part};
+    use crate::hostmem::{Place, Pool};
+    use super::{BUSY, COPIED, Ordering, PRESENTS, RingStats, Size, TOGGLES, session, toggles};
+
+    /// Maximum frame-time samples kept for the live filled-area graph.
+    const GRAPH_SAMPLES: usize = 120;
+    /// How often the HUD repaints during steady play (250 ms = 4 Hz).
+    const REFRESH: Duration = Duration::from_millis(250);
+    /// The samples of the presents' count the presented rate is over (the
+    /// last second's, at [`REFRESH`]).
+    const PRESENT_SAMPLES: usize = 5;
+
+    /// Visibility toggles for optional `F9` HUD sections.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct PanelOpts {
+        pub(crate) small_detail: bool,
+        pub(crate) graph: bool,
+        pub(crate) vram: bool,
+        pub(crate) fg: bool,
+    }
+
+    impl PanelOpts {
+        fn live() -> Self {
+            Self {
+                small_detail: panels::shows(Part::SmallDetail),
+                graph: panels::shows(Part::Graph),
+                vram: panels::shows(Part::Vram),
+                fg: panels::shows(Part::Fg),
+            }
+        }
+    }
+
+    /// VRAM + allocator pool snapshot rendered by the RGBA HUD.
+    #[derive(Clone, Debug)]
+    pub(crate) struct VramInfo {
+        pub(crate) used: u64,
+        pub(crate) target: u64,
+        pub(crate) budget: u64,
+        pub(crate) over_target: bool,
+        pub(crate) shared_used: u64,
+        pub(crate) shared_budget: u64,
+        pub(crate) pools: Vec<(Pool, u64, [u8; 3])>,
+        pub(crate) heaps_free: u64,
+        pub(crate) named_total: u64,
+    }
+
+    /// Pure telemetry snapshot passed to the RGBA HUD painter.
+    #[derive(Clone, Debug)]
+    pub(crate) struct PanelInput {
+        pub(crate) title_fps: Option<f64>,
+        pub(crate) title_ms: Option<f64>,
+        pub(crate) shown_fps: Option<f64>,
+        pub(crate) fg_each: u32,
+        pub(crate) fg_backend: &'static str,
+        pub(crate) fg_proxy: bool,
+        pub(crate) times: Vec<f32>,
+        pub(crate) stats: RingStats,
+        pub(crate) dropped: u64,
+        pub(crate) gpu_busy: Option<f32>,
+        pub(crate) copied_mb: Option<f32>,
+        pub(crate) commit_bytes: u64,
+        pub(crate) vram: Option<VramInfo>,
+        pub(crate) pipelines: [u64; 4],
+    }
+
+    /// What the HUD is made from, kept while it shows.
+    pub(super) struct Sampler {
+        /// The [`session`] it was started in: shown again, it starts anew.
+        session: u32,
+        /// Last preset rendered, so switching presets refreshes immediately.
+        mode: Size,
+        /// Last `panels::revision()` rendered, so F10 style tweaks refresh immediately.
+        style_rev: u64,
+        /// Last output size rendered for, so resolution changes refresh immediately.
+        output: (u32, u32),
+        last: Instant,
+        /// The last frames' times, milliseconds, oldest first.
+        times: VecDeque<f32>,
+        refreshed: Option<Instant>,
+        /// The presents' count at the last refreshes, oldest first.
+        presents: VecDeque<(Instant, u64)>,
+        /// Last observed FG state `(fg_each, fg_backend, proxy_presents)` to suppress stale windows.
+        last_fg: (u32, &'static str, bool),
+    }
+
+    static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+
+    pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
+        SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One of the title's frames reached the host's present (on either path).
+    pub(crate) fn frame() {
+        super::record_ring();
+        super::poll_key();
+        let size = Size::of(toggles());
+        if size == Size::Off {
+            return;
+        }
+        let mut held = lock();
+        let t = TOGGLES.load(Ordering::Acquire);
+        let live_size = Size::of(t);
+        if live_size == Size::Off {
+            return;
+        }
+        let now = Instant::now();
+        let style_rev = panels::revision();
+        let out_dim = painted::output();
+        if held.as_ref().is_none_or(|s| s.session != session(t)) {
+            let mut recent = super::read_ring_newest_first();
+            recent.truncate(GRAPH_SAMPLES);
+            recent.reverse();
+            let mut times = VecDeque::with_capacity(GRAPH_SAMPLES + 1);
+            times.extend(recent);
+            *held = Some(Sampler {
+                session: session(t),
+                mode: live_size,
+                style_rev,
+                output: out_dim,
+                last: now,
+                times,
+                refreshed: None,
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                last_fg: (0, "", false),
+            });
+        }
+        let s = held.as_mut().expect("made above");
+        let immediate = s.mode != live_size || s.style_rev != style_rev || s.output != out_dim;
+        if immediate {
+            s.mode = live_size;
+            s.style_rev = style_rev;
+            s.output = out_dim;
+        }
+        if s.refreshed.is_some() {
+            let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
+            s.times.push_back(ms);
+            while s.times.len() > GRAPH_SAMPLES {
+                s.times.pop_front();
+            }
+        }
+        s.last = now;
+        if !immediate && s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+            return;
+        }
+        s.refreshed = Some(now);
+        let fg_state = {
+            let (each, backend, _, proxy) = super::generation();
+            (each, backend, proxy)
+        };
+        if s.last_fg != fg_state {
+            s.presents.clear();
+            s.last_fg = fg_state;
+        }
+        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        if s.presents.len() > PRESENT_SAMPLES {
+            s.presents.pop_front();
+        }
+        let opts = PanelOpts::live();
+        let input = s.snapshot(live_size, opts, fg_state);
+        painted::submit(HudFrame {
+            mode: live_size,
+            opts,
+            input,
+            output: out_dim,
+        });
+    }
+
+    /// A pool's colour, distinct from the others' on the dark obsidian ground.
+    fn colour(pool: Pool) -> [u8; 3] {
+        match pool {
+            Pool::Streamed => [86, 156, 255],
+            Pool::Textures => [255, 146, 72],
+            Pool::Copies => [96, 206, 124],
+            Pool::FedHeap => [236, 206, 76],
+            Pool::Geometry => [184, 124, 255],
+            Pool::RayTracing => [255, 98, 124],
+            Pool::Bind => [80, 214, 214],
+            Pool::FrameGen => [244, 124, 206],
+            Pool::Sharpen => [140, 232, 176],
+            Pool::Upload => [168, 196, 92],
+            Pool::ReadBack => [204, 164, 126],
+            Pool::Diagnostics => [164, 164, 196],
+            Pool::AliasPool => [226, 232, 120],
+        }
+    }
+
+    pub(super) fn compute_shown_fps(
+        proxy_presents: bool,
+        fg_each: u32,
+        title_fps: Option<f64>,
+        presents: &VecDeque<(Instant, u64)>,
+    ) -> Option<f64> {
+        if fg_each <= 1 {
+            return None;
+        }
+        if proxy_presents {
+            title_fps.map(|fps| fps * f64::from(fg_each))
+        } else {
+            match (presents.front(), presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 => {
+                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                }
+                _ => None,
+            }
+        }
+    }
+
+    impl Sampler {
+        fn snapshot(
+            &self,
+            mode: Size,
+            opts: PanelOpts,
+            (fg_each, fg_backend, fg_proxy): (u32, &'static str, bool),
+        ) -> PanelInput {
+            let stats = super::ring_stats();
+            let title_fps = stats.fps_1s;
+            let title_ms = stats.frame_ms_1s;
+            let shown_fps = compute_shown_fps(fg_proxy, fg_each, title_fps, &self.presents);
+            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let need_vram = mode != Size::Minimal && opts.vram;
+            let vram = if need_vram {
+                crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| {
+                    let figures = crate::cardmem::figures();
+                    let target = figures.map_or(g[0][0], |f| f.target());
+                    let over_target = figures.is_some_and(|f| g[0][1] > f.target());
+                    let (pools, heaps_free, named_total) = if mode == Size::Dev {
+                        let a = crate::hostmem::now();
+                        let pools = a
+                            .largest(Place::Card)
+                            .into_iter()
+                            .map(|(p, bytes)| (p, bytes, colour(p)))
+                            .collect();
+                        (pools, a.free[Place::Card as usize], a.total(Place::Card))
+                    } else {
+                        (Vec::new(), 0, 0)
+                    };
+                    VramInfo {
+                        used: g[0][1],
+                        target,
+                        budget: g[0][0],
+                        over_target,
+                        shared_used: g[1][1],
+                        shared_budget: g[1][0],
+                        pools,
+                        heaps_free,
+                        named_total,
+                    }
+                })
+            } else {
+                None
+            };
+            let need_graph = mode != Size::Minimal && opts.graph;
+            PanelInput {
+                title_fps,
+                title_ms,
+                shown_fps,
+                fg_each,
+                fg_backend,
+                fg_proxy,
+                times: if need_graph { self.times.iter().copied().collect() } else { Vec::new() },
+                stats,
+                dropped: if mode == Size::Dev { crate::draw::dropped_now() } else { 0 },
+                gpu_busy: (opts.vram && !busy.is_nan()).then_some(busy),
+                copied_mb: (opts.vram && !copied.is_nan()).then_some(copied),
+                commit_bytes: if mode == Size::Dev { crate::host::private_bytes() } else { 0 },
+                vram,
+                pipelines: if mode == Size::Dev { crate::pipeline::host_counts() } else { [0; 4] },
+            }
+        }
+    }
+}

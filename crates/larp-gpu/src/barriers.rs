@@ -111,7 +111,13 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+// Buffer reads in the title mapping: vertex, constant, index, shader,
+// indirect, copy and resolve source. COMMON is zero and excluded on each side.
+// Adapted from LarpCity #211 (`8b7cb1b5c`, GPL-3.0-or-later).
+const PURE_READ_ACCESSES: u32 =
+    0x1 | 0x2 | 0x4 | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -508,6 +514,16 @@ pub(crate) struct Global {
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
 impl Global {
+    /// DirectX-Specs Enhanced Barriers: buffers have no layout and concurrent
+    /// reads need no ordering when immediately covered by an adjacent full wait
+    /// (`ALL/COMMON -> ALL/COMMON`). Adapted from LarpCity #211 (`8b7cb1b5c`).
+    fn buffer_reads(self) -> bool {
+        self.known()
+            && !self.sync.contains(&SYNC_NONE)
+            && !self.orders_indirect()
+            && self.access.iter().all(|&a| a != ACCESS_COMMON && a & !PURE_READ_ACCESSES == 0)
+    }
+
     /// Whether what follows it reads indirect arguments behind it: SyncAfter
     /// covers execute-indirect and AccessAfter names indirect arguments or
     /// any access (the test vkd3d-proton makes,
@@ -695,7 +711,12 @@ pub(crate) struct Read {
 /// first). A group of an unknown type or with a record count outside
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
 /// outside the title's mappings, become [`FULL`] (counted).
+#[allow(dead_code)]
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
+    read_with(count, groups, read, false);
+}
+
+fn read_with(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
@@ -719,6 +740,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        // A texture group can insert twin copies ahead of this batch.
+        let covered = after_full && groups.iter().all(|group| group.kind == GROUP_BUFFER);
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -738,7 +761,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
                         read.entries.push((g, Some(r.resource)));
-                        read.take(g);
+                        read.take_buffer(g, covered);
                     }
                 }
                 GROUP_TEXTURE => {
@@ -1172,6 +1195,13 @@ impl Read {
         self.kept.push(g);
     }
 
+    fn take_buffer(&mut self, g: Global, covered: bool) {
+        if covered && g.buffer_reads() {
+            return;
+        }
+        self.take(g);
+    }
+
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
         if !g.known() {
@@ -1279,6 +1309,7 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
+    WindowVisibility,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1292,6 +1323,14 @@ pub(crate) enum Wait {
 }
 
 impl Wait {
+    // LarpCity #142, e06dad5225f00213d554622630aefc8be51b58c6
+    // (gamingwithhomie, Jesse Casco, vanya890, GPL-3.0-or-later).
+    // The emissive visibility producer writes UAVs fetched by later
+    // work on this queue. This is not a cross-queue fence.
+    pub(crate) fn after_compute(hash: &str) -> Option<Self> {
+        (hash == "a1f6cdf8874960a9").then_some(Self::WindowVisibility)
+    }
+
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
     /// - After the clamp: its compute writes before; the fetch after.
@@ -1307,6 +1346,10 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
+            Wait::WindowVisibility => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1318,6 +1361,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
+            Wait::WindowVisibility => "after the window visibility dispatch",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1328,6 +1372,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
+            Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -1702,12 +1747,37 @@ impl Batch {
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
+fn after_full_state(
+    after_full: bool,
+    kept: &[Global],
+    has_textures: bool,
+    twins: impl IntoIterator<Item = bool>,
+) -> bool {
+    let (mut has_twin_out, mut has_twin_in) = (false, false);
+    for is_in in twins {
+        if is_in {
+            has_twin_in = true;
+        } else {
+            has_twin_out = true;
+        }
+    }
+    if kept.is_empty() && !has_textures {
+        after_full && !has_twin_out && !has_twin_in
+    } else {
+        !has_textures && kept == [FULL] && !has_twin_in
+    }
+}
+
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        self::read(count, groups, read);
+        // Keep every buffer-read barrier intact on Intel Arc B580 to prevent
+        // stale Hi-Z/visibility/indirect cache reads across compute/draw boundaries.
+        let after_full = list.after_full_barrier.load(std::sync::atomic::Ordering::Relaxed)
+            && crate::host::initialized_arc_b580() != Some(true);
+        read_with(count, groups, read, after_full);
         read.widen();
         read.host_access();
         dedup_globals(&mut read.kept);
@@ -1758,6 +1828,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
+        let full = after_full_state(
+            after_full,
+            &read.kept,
+            !read.textures.is_empty(),
+            read.twins.iter().map(|t| t.0),
+        );
+        list.after_full_barrier.store(full, std::sync::atomic::Ordering::Relaxed);
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
@@ -1840,8 +1917,34 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.note_barriers(&[FULL], &[]);
     list.bump_indirect_epoch();
     record(&list.list7, &[FULL], &[]);
+    list.after_full_barrier.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
+}
+
+#[cfg(test)]
+#[test]
+fn arc_barrierx_skips_pure_buffer_reads_after_full_wait() {
+    let pure_read = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+        access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+    };
+    assert!(pure_read.buffer_reads());
+    let uav_write = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+    };
+    assert!(!uav_write.buffer_reads());
+    assert!(!FULL.buffer_reads());
+    let mut r = Read::default();
+    r.take_buffer(pure_read, true);
+    assert!(r.kept.is_empty());
+    r.take_buffer(pure_read, false);
+    assert_eq!(r.kept, vec![pure_read]);
+    assert!(after_full_state(true, &[], false, []));
+    assert!(after_full_state(false, &[FULL], false, [false]));
+    assert!(!after_full_state(false, &[FULL], false, [true]));
+    assert!(!after_full_state(true, &[], true, []));
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it.
@@ -2165,7 +2268,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_WINDOW_VISIBILITY: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// All entries by their four values, and buffer entries by object.
@@ -2344,7 +2448,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} after window visibility; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2354,6 +2458,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_VISIBILITY],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2775,3 +2880,15 @@ mod arc_depth_test;
 
 #[cfg(all(test, windows))]
 mod arc_compute_test;
+
+
+#[test]
+fn arc9_emissive_visibility_only() {
+    let barrier = Wait::after_compute("a1f6cdf8874960a9").unwrap().global();
+    assert!(barrier.global_takes() && barrier.orders_indirect());
+    assert_eq!(barrier.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+    assert_eq!(barrier.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+    for other in ["", "9b330a4c15bc3e97", "741447eb077ae6d3", "a1f6cdf8874960a8"] {
+        assert!(Wait::after_compute(other).is_none());
+    }
+}

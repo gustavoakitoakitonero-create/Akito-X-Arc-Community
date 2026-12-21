@@ -1,0 +1,40 @@
+{
+  "launch": {
+    "console": "series-s",
+    "graphicsApi": "dx12",
+    "resolution": "1920x1080",
+    "rt": "hardware",
+    "asyncCompute": false,
+    "streamBudget": null,
+    "cardBudget": null,
+    "keptMipsMb": null,
+    "mipBias": null,
+    "ultrawide": false
+  },
+  "picture": {
+    "frame_rate": "30",
+    "upscaler": "xess",
+    "upscaler_mode": "quality",
+    "ray_reconstruction": "off",
+    "reflex": "off",
+    "frame_generation": "off",
+    "frame_warp": "off",
+    "taa": "0",
+    "motion_blur": "off",
+    "global_illumination_quality": "ultra",
+    "lighting_quality": "medium",
+    "reflection_quality": "medium",
+    "water_quality": "medium",
+    "water_reflection_ssr": "on",
+    "tree_quality": "medium",
+    "tree_tessellation_enabled": "off",
+    "lod_scale": "1",
+    "grass_lod": "0.8",
+    "directional_shadow_quality": "medium",
+    "rt_dynamic_shadows": "on",
+    "volumetrics_quality": "medium",
+    "draw_scale": "default",
+    "small_cull_threshold": "default",
+    "imposter_quality": "default"
+  }
+}

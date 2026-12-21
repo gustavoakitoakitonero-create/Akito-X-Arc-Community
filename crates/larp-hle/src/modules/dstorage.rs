@@ -614,7 +614,21 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            // LarpCity #244, adapted to this fork's cache reader. Only workers
+            // holding large scratch wake on timeout. Recheck work after relocking.
+            if store::large_reader() {
+                let (guard, timeout) = scheduler.work.wait_timeout(lanes, std::time::Duration::from_secs(5))
+                    .unwrap_or_else(|e| e.into_inner());
+                if timeout.timed_out() {
+                    drop(guard);
+                    store::trim_idle_reader();
+                    lanes = scheduler.lock();
+                } else {
+                    lanes = guard;
+                }
+            } else {
+                lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            }
             continue;
         };
         drop(lanes);
@@ -1457,6 +1471,129 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
+/// Win32 `ERROR_NO_SYSTEM_RESOURCES` (1450 / `0x5AA`): transient kernel pool or
+/// MDL exhaustion during a large or concurrent file read.
+/// Adapted from LarpCity #255 (`40614d5ee`, ExzoTikStyle, GPL-3.0-or-later).
+const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+
+/// Smallest chunk `read_whole` splits down to after [`ERROR_NO_SYSTEM_RESOURCES`].
+const MIN_READ_CHUNK: usize = 64 << 10;
+
+/// Backoff delays between [`ERROR_NO_SYSTEM_RESOURCES`] retries once the read
+/// chunk is already at or below [`MIN_READ_CHUNK`] (260 ms total sleep budget).
+const RESOURCE_RETRY_BACKOFFS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(10),
+    std::time::Duration::from_millis(50),
+    std::time::Duration::from_millis(200),
+];
+
+/// Hard ceiling on cumulative retry and backoff time spent recovering from
+/// [`ERROR_NO_SYSTEM_RESOURCES`] within one request.
+const RESOURCE_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn read_whole(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    mut wait: impl FnMut(std::time::Duration),
+    mut now: impl FnMut() -> std::time::Instant,
+) -> Result<(), HRESULT> {
+    let mut done = 0usize;
+    let mut chunk_cap = out.len();
+    let mut backoffs = RESOURCE_RETRY_BACKOFFS.into_iter();
+    let mut retry_spent = std::time::Duration::ZERO;
+    let mut in_retry = false;
+    let mut splits = 0u32;
+    let mut retries = 0u32;
+
+    while done < out.len() {
+        let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
+            return Err(END_OF_FILE);
+        };
+        let want = (out.len() - done).min(chunk_cap);
+        let attempt_start = in_retry.then(&mut now);
+        match read(&mut out[done..done + want], at) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => {
+                if n > want {
+                    return Err(E_FAIL);
+                }
+                done += n;
+                in_retry = false;
+            }
+            Err(error) => {
+                if error.raw_os_error() != Some(ERROR_NO_SYSTEM_RESOURCES) {
+                    return Err(from_win32(&error));
+                }
+                if let Some(start) = attempt_start {
+                    retry_spent = retry_spent.saturating_add(now().saturating_duration_since(start));
+                }
+                if retry_spent >= RESOURCE_RETRY_DEADLINE {
+                    return Err(from_win32(&error));
+                }
+                in_retry = true;
+                if want > MIN_READ_CHUNK {
+                    chunk_cap = (want / 2).max(MIN_READ_CHUNK);
+                    splits += 1;
+                    continue;
+                }
+                let Some(delay) = backoffs.next() else {
+                    return Err(from_win32(&error));
+                };
+                let remaining_budget = RESOURCE_RETRY_DEADLINE.saturating_sub(retry_spent);
+                let sleep_for = delay.min(remaining_budget);
+                let sleep_start = now();
+                wait(sleep_for);
+                let waited = now().saturating_duration_since(sleep_start).max(sleep_for);
+                retry_spent = retry_spent.saturating_add(waited);
+                retries += 1;
+            }
+        }
+    }
+
+    if splits > 0 || retries > 0 {
+        tracing::debug!(
+            offset,
+            size_bytes = out.len(),
+            chunk_bytes = chunk_cap,
+            splits,
+            retries,
+            "dstorage: recovered file read after ERROR_NO_SYSTEM_RESOURCES"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn arc_dstorage_read_whole_splits_and_retries_on_1450() {
+    let mut buf = vec![0u8; 256 << 10];
+    let mut calls = 0usize;
+    let mut sleeps = 0usize;
+    let now = std::time::Instant::now();
+    let res = read_whole(
+        &mut buf,
+        4096,
+        |slice, at| {
+            calls += 1;
+            if slice.len() > (64 << 10) {
+                return Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES));
+            }
+            if calls == 3 {
+                return Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES));
+            }
+            slice.fill((at & 0xff) as u8);
+            Ok(slice.len())
+        },
+        |_| sleeps += 1,
+        || now,
+    );
+    assert!(res.is_ok());
+    assert_eq!(sleeps, 1);
+    assert!(calls >= 6);
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -1467,17 +1604,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let owned = entry.reader();
     let file = owned.as_ref().unwrap_or(&entry.file);
-    let mut done = 0;
-    let result = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let result = read_whole(
+        out,
+        request.offset,
+        |buf, at| file.seek_read(buf, at),
+        std::thread::sleep,
+        std::time::Instant::now,
+    );
     if let Some(reader) = owned {
         entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }

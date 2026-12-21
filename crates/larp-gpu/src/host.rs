@@ -236,6 +236,7 @@ thread_local! {
 }
 
 pub(crate) struct Host {
+    buffer_loss: removal_watch::BufferLoss,
     pub(crate) device: ID3D12Device,
     pub(crate) arc_queries: Option<crate::query::IdleChunks>,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -291,6 +292,179 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Bounded per-Host spare pools for device-local per-list bind buffers
+    /// (`card_constants` and `indirect_args`), recycled strictly after GPU
+    /// completion in `HostList::clear` (LarpCity #217 `68c006904`).
+    bind_spares: std::sync::Arc<BindSpares>,
+}
+
+/// Bounded FIFO/smallest-fit spare pool for device-local `HostList` bind buffers.
+/// Adapted from LarpCity #217 (`68c006904`, ExzoTikStyle / vanya890 / mothercore, GPL-3.0-or-later).
+struct BindSpares<R = ID3D12Resource> {
+    const_spare: Mutex<SpareQueue<R>>,
+    indirect_spare: Mutex<SpareQueue<R>>,
+    const_cap: u64,
+    indirect_cap: u64,
+}
+
+const CONST_SPARE_CAP_BYTES: u64 = 32 << 20;
+const INDIRECT_SPARE_CAP_BYTES: u64 = 64 << 20;
+
+struct SpareQueue<R> {
+    items: std::collections::VecDeque<(R, u64)>,
+    bytes: u64,
+}
+
+impl<R> Default for SpareQueue<R> {
+    fn default() -> Self {
+        Self { items: std::collections::VecDeque::new(), bytes: 0 }
+    }
+}
+
+impl<R> BindSpares<R> {
+    fn new(const_cap: u64, indirect_cap: u64) -> Self {
+        Self {
+            const_spare: Mutex::default(),
+            indirect_spare: Mutex::default(),
+            const_cap,
+            indirect_cap,
+        }
+    }
+
+    fn take_const(&self, exact_size: u64) -> Option<R> {
+        let mut q = self.const_spare.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = q.items.iter().position(|(_, sz)| *sz == exact_size)?;
+        let (buf, sz) = q.items.remove(pos)?;
+        q.bytes -= sz;
+        Some(buf)
+    }
+
+    fn take_indirect_at_least(&self, needed: u64) -> Option<(R, u64)> {
+        let mut q = self.indirect_spare.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(usize, u64)> = None;
+        for (i, (_, sz)) in q.items.iter().enumerate() {
+            if *sz >= needed && best.is_none_or(|(_, b)| *sz < b) {
+                best = Some((i, *sz));
+            }
+        }
+        let (pos, _) = best?;
+        let (buf, sz) = q.items.remove(pos)?;
+        q.bytes -= sz;
+        Some((buf, sz))
+    }
+
+    /// Returns a completed buffer to `queue` up to `cap`, pushing any evicted or
+    /// rejected surplus into `evicted` so the caller drops COM objects off-lock.
+    fn put_into(queue: &Mutex<SpareQueue<R>>, cap: u64, buf: R, size: u64, evicted: &mut Vec<R>) {
+        if size == 0 || size > cap {
+            evicted.push(buf);
+            return;
+        }
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        while q.bytes.saturating_add(size) > cap {
+            let Some((old, old_sz)) = q.items.pop_front() else { break };
+            q.bytes -= old_sz;
+            evicted.push(old);
+        }
+        q.bytes += size;
+        q.items.push_back((buf, size));
+    }
+
+    fn put_const(&self, buf: R, size: u64, evicted: &mut Vec<R>) {
+        Self::put_into(&self.const_spare, self.const_cap, buf, size, evicted);
+    }
+
+    fn put_indirect(&self, buf: R, size: u64, evicted: &mut Vec<R>) {
+        Self::put_into(&self.indirect_spare, self.indirect_cap, buf, size, evicted);
+    }
+
+    fn drain(&self) {
+        let const_items: Vec<_> = {
+            let mut q = self.const_spare.lock().unwrap_or_else(|e| e.into_inner());
+            q.bytes = 0;
+            q.items.drain(..).collect()
+        };
+        let indirect_items: Vec<_> = {
+            let mut q = self.indirect_spare.lock().unwrap_or_else(|e| e.into_inner());
+            q.bytes = 0;
+            q.items.drain(..).collect()
+        };
+        drop(const_items);
+        drop(indirect_items);
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.bind_spares.drain();
+    }
+}
+
+#[cfg(test)]
+mod arc_bind_spares_tests {
+    use super::{BindSpares, is_all_subresources};
+
+    #[test]
+    fn bind_spares_reuses_exact_const_and_smallest_fit_indirect() {
+        let spares = BindSpares::<u32>::new(2 << 20, 512 << 10);
+        let mut evicted = Vec::new();
+        // Oversize and zero-sized entries are rejected immediately.
+        spares.put_const(1, 0, &mut evicted);
+        spares.put_const(2, 4 << 20, &mut evicted);
+        assert_eq!(evicted, vec![1, 2]);
+        evicted.clear();
+
+        // FIFO cap eviction on const pool (2 MiB cap = two 1 MiB entries).
+        spares.put_const(10, 1 << 20, &mut evicted);
+        spares.put_const(20, 1 << 20, &mut evicted);
+        spares.put_const(30, 1 << 20, &mut evicted);
+        assert_eq!(evicted, vec![10]);
+        assert_eq!(spares.take_const(1 << 20), Some(20));
+        assert_eq!(spares.take_const(1 << 20), Some(30));
+        assert_eq!(spares.take_const(1 << 20), None);
+
+        // Smallest-fit reuse on indirect pool.
+        evicted.clear();
+        spares.put_indirect(100, 256 << 10, &mut evicted);
+        spares.put_indirect(101, 128 << 10, &mut evicted);
+        spares.put_indirect(102, 64 << 10, &mut evicted);
+        assert!(evicted.is_empty());
+        assert_eq!(spares.take_indirect_at_least(100 << 10), Some((101, 128 << 10)));
+        assert_eq!(spares.take_indirect_at_least(100 << 10), Some((100, 256 << 10)));
+        assert_eq!(spares.take_indirect_at_least(100 << 10), None);
+        assert_eq!(spares.take_indirect_at_least(64 << 10), Some((102, 64 << 10)));
+        spares.drain();
+    }
+
+    #[test]
+    fn all_subresources_ignores_trailing_array_and_plane_fields() {
+        assert!(is_all_subresources(crate::barriers::WHOLE));
+        assert!(is_all_subresources([u32::MAX, 0, 3, 1, 0, 1]));
+        assert!(!is_all_subresources([u32::MAX, 1, 0, 1, 0, 1]));
+        assert!(!is_all_subresources([0, 0, 0, 0, 0, 0]));
+    }
+}
+
+static FRAME_REPORT_HOOKS: OnceLock<(fn() -> bool, fn(bool))> = OnceLock::new();
+
+/// Registers the off-present-thread periodic frame report hooks from `larp-core`
+/// (`LarpCity #229`, `65de50656`), keeping `Cargo.lock` unchanged.
+pub fn set_frame_report_hooks(enter: fn() -> bool, exit: fn(bool)) {
+    let _ = FRAME_REPORT_HOOKS.set((enter, exit));
+}
+
+struct FrameReportGuard(Option<(bool, fn(bool))>);
+impl FrameReportGuard {
+    fn enter() -> Self {
+        Self(FRAME_REPORT_HOOKS.get().map(|&(enter, exit)| (enter(), exit)))
+    }
+}
+impl Drop for FrameReportGuard {
+    fn drop(&mut self) {
+        if let Some((active, exit)) = self.0.take() {
+            exit(active);
+        }
+    }
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1171,6 +1345,7 @@ pub(crate) fn log_removal_context() {
     };
     let flights = flights_of(&line);
     if !flights.is_empty() {
+        removal_watch::progress::snapshot(&flights);
         say_flights(&flights, "in the line at the removal", 0, true);
     }
 }
@@ -1341,6 +1516,7 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
         return;
     };
     let other = crate::queues::other(queue);
+    CARD_CLOCK_WATCHED[queue].store(true, Ordering::Relaxed);
     let mut seen = 0;
     loop {
         let target = {
@@ -1353,8 +1529,13 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
         };
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+            if clock.fences[queue].SetEventOnCompletion(target, event).is_err()
+                || WaitForSingleObject(event, INFINITE) != windows::Win32::Foundation::WAIT_OBJECT_0
+            {
+                CARD_CLOCK_WATCHED[queue].store(false, Ordering::Relaxed);
+                tracing::warn!(queue, "Arc queue gauge unavailable");
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                return;
             }
         }
         seen = target;
@@ -1446,12 +1627,47 @@ fn presents_ahead_line() {
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 
+// Based on LarpCity 03ef559655263367a1e9baf9d98d843a09f2c903 and
+// d659cb9a8f76. A missing event or worker must not read as 100% busy.
+static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+fn queue_activity(watched: [bool; 2], idle: f64, ms: f64) -> Option<f64> {
+    if watched != [true, true] || !idle.is_finite() || !ms.is_finite() || ms <= 0.0 || idle < 0.0 {
+        return None;
+    }
+    Some((100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0))
+}
+
+#[test]
+fn arc9_queue_activity_requires_both_watches() {
+    for watches in [[false, false], [false, true], [true, false]] {
+        assert_eq!(queue_activity(watches, 0.0, 16.0), None);
+    }
+    assert_eq!(queue_activity([true; 2], 0.0, 0.0), None);
+    assert_eq!(queue_activity([true; 2], f64::NAN, 16.0), None);
+    assert_eq!(queue_activity([true; 2], 210.0, 350.0), Some(40.0));
+    assert_eq!(queue_activity([true; 2], 400.0, 350.0), Some(0.0));
+    assert_eq!(queue_activity([true; 2], 0.0, 350.0), Some(100.0));
+}
+
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-    let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
+    let watched = CARD_CLOCK_WATCHED.each_ref().map(|w| w.load(Ordering::Relaxed));
+    let Some(busy) = queue_activity(watched, idle, ms) else {
+        tracing::info!("Arc queue activity unavailable");
+        return f64::NAN; // Existing overlay hides unavailable readings.
+    };
+    // Already sampled. Expose one line per report, no new fences or waits.
+    tracing::info!(
+        queue_active_pct = busy.round() as u32,
+        idle_ms = idle, idle_submit_ms = behind, submit_wait_ms = stood,
+        queues_overlap_ms = both, graphics_hold_ms = graphics, compute_hold_ms = compute,
+        "Arc queue activity"
+    );
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
@@ -1862,9 +2078,10 @@ fn create() -> windows::core::Result<Host> {
             if (luid.HighPart, luid.LowPart) != (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart) {
                 return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "D3D12 adapter differs from DXGI selection"));
             }
+            let backend = if on_vkd3d() { "vulkan (vkd3d-proton)" } else { "dx12" };
             tracing::info!(
                 name = %String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'),
-                vendor = desc.VendorId, device = desc.DeviceId, "Akito X Arc: D3D12 adapter confirmed"
+                vendor = desc.VendorId, device = desc.DeviceId, backend, "Akito X Arc: host GPU adapter confirmed"
             );
         } else {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
@@ -1948,6 +2165,7 @@ fn create() -> windows::core::Result<Host> {
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
         let mut host = Host {
+            buffer_loss: removal_watch::BufferLoss::default(),
             device,
             arc_queries: None,
             queues: [queue, compute],
@@ -1971,6 +2189,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            bind_spares: std::sync::Arc::new(BindSpares::new(CONST_SPARE_CAP_BYTES, INDIRECT_SPARE_CAP_BYTES)),
         };
         if std::env::var("LARP_ARC_QUERY_POOL").as_deref() == Ok("1") && host.is_arc_b580() {
             host.arc_queries = Some(Default::default());
@@ -2144,6 +2363,12 @@ pub(crate) struct HostList {
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
     card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// Reference to the owning Host's bounded spare pools for `card_constants` and `indirect_args`.
+    bind_spares: std::sync::Arc<BindSpares>,
+    /// True immediately after a full global barrier (`ALL/COMMON -> ALL/COMMON`)
+    /// with no intervening commands; cleared on any command or write so only an
+    /// adjacent pure-read `BarrierX` buffer group can elide redundant reads (#211).
+    pub(crate) after_full_barrier: std::sync::atomic::AtomicBool,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -2209,6 +2434,7 @@ pub(crate) struct HostList {
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
     notes: removal_watch::Notes,
+    progress: Option<removal_watch::progress::Slot>,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -2376,7 +2602,204 @@ float plane(float4 p : SV_Position) : SV_Depth {
 /// shortcut: a view must last until its list has run; with a pass for
 /// each command that writes a twin of a depth plane (a handful a frame)
 /// the ring is far from coming round.
+/// Views of twins the pass reads in its primary shader-visible heap.
+/// Slots are leased per recording (`PlaneSlotPool` / `PlaneSlotsLease`)
+/// and returned only after GPU completion via `Deferred::clear` + `retire`;
+/// if all `PLANE_VIEWS` primary slots are in flight, remaining subresources
+/// spill to an on-demand overflow descriptor heap held by the same lease so
+/// no mip or slice is ever skipped.
+/// Adapted from LarpCity #193 (`1429039b1`) / `cuddlyblanket/larp-frontier` (GPL-3.0-or-later).
 const PLANE_VIEWS: u32 = 256;
+
+/// Overflow fallback counters for [`record_plane_pass`]:
+/// `[0]` overflow heaps allocated, `[1]` subresource draws served via overflow.
+static PLANE_OVERFLOW: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// On-demand shader-visible descriptor heap allocated when all
+/// [`PLANE_VIEWS`] primary slots are still in flight.
+struct PlaneOverflowHeap {
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    #[cfg(feature = "diagnostics")]
+    step: u32,
+    #[cfg(feature = "diagnostics")]
+    count: u32,
+}
+
+// SAFETY: D3D12 descriptor heaps are free-threaded COM interfaces.
+unsafe impl Send for PlaneOverflowHeap {}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for PlaneOverflowHeap {
+    fn drop(&mut self) {
+        for i in 0..self.count {
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: self.cpu + (u64::from(i) * u64::from(self.step)) as usize,
+            };
+            crate::shows::wrote(cpu, None, "a pass's overflow heap was retired");
+        }
+    }
+}
+
+/// Pool of primary descriptor slot indices (`0..capacity`) for [`PlanePass`].
+struct PlaneSlotPool {
+    capacity: u32,
+    free: Mutex<std::collections::VecDeque<u32>>,
+}
+
+impl PlaneSlotPool {
+    fn new(capacity: u32) -> Self {
+        Self {
+            capacity,
+            free: Mutex::new((0..capacity).collect()),
+        }
+    }
+
+    fn take_up_to(&self, count: usize) -> Vec<u32> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let take = count.min(free.len());
+        let mut slots = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(slot) = free.pop_front() {
+                slots.push(slot);
+            }
+        }
+        slots
+    }
+
+    fn return_slots(&self, slots: impl IntoIterator<Item = u32>) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots {
+            debug_assert!(slot < self.capacity);
+            free.push_back(slot);
+        }
+    }
+
+    fn acquire_plan<H, E>(
+        self: &std::sync::Arc<Self>,
+        total: u32,
+        make_overflow: impl FnOnce(u32) -> Result<H, E>,
+    ) -> (PlaneSlotsLease<H>, u32, Option<E>)
+    where
+        H: Send + 'static,
+    {
+        let primary = self.take_up_to(total as usize);
+        let primary_count = primary.len() as u32;
+        let overflow_needed = total.saturating_sub(primary_count);
+        let mut lease = PlaneSlotsLease {
+            pool: std::sync::Arc::clone(self),
+            slots: primary,
+            overflow: None,
+        };
+        if overflow_needed == 0 {
+            return (lease, 0, None);
+        }
+        match make_overflow(overflow_needed) {
+            Ok(heap) => {
+                lease.overflow = Some(heap);
+                (lease, overflow_needed, None)
+            }
+            Err(err) => (lease, 0, Some(err)),
+        }
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+struct RetiredPlaneSlots {
+    pool: std::sync::Arc<PlaneSlotPool>,
+    slots: Vec<u32>,
+}
+
+impl Drop for RetiredPlaneSlots {
+    fn drop(&mut self) {
+        if !self.slots.is_empty() {
+            self.pool.return_slots(self.slots.drain(..));
+        }
+    }
+}
+
+struct PlaneSlotsLease<H: Send + 'static = PlaneOverflowHeap> {
+    pool: std::sync::Arc<PlaneSlotPool>,
+    slots: Vec<u32>,
+    overflow: Option<H>,
+}
+
+impl<H: Send + 'static> Drop for PlaneSlotsLease<H> {
+    fn drop(&mut self) {
+        let slots = std::mem::take(&mut self.slots);
+        let overflow = self.overflow.take();
+        if slots.is_empty() && overflow.is_none() {
+            return;
+        }
+        retire((
+            (!slots.is_empty()).then(|| RetiredPlaneSlots {
+                pool: std::sync::Arc::clone(&self.pool),
+                slots,
+            }),
+            overflow,
+        ));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaneInitialHeap {
+    Primary,
+    Overflow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaneDrawSlot {
+    Primary(u32),
+    Overflow { slot: u32, rebind: bool },
+}
+
+fn plan_plane_pass_draws(
+    slices: u32,
+    mips: u32,
+    primary_slots: &[u32],
+    overflow_count: u32,
+    mut bind_initial: impl FnMut(PlaneInitialHeap),
+    mut emit: impl FnMut(u32, u32, PlaneDrawSlot),
+) {
+    let primary_count = primary_slots.len();
+    let drawable = primary_count.saturating_add(overflow_count as usize);
+    if drawable == 0 || slices == 0 || mips == 0 {
+        return;
+    }
+    bind_initial(if primary_count > 0 {
+        PlaneInitialHeap::Primary
+    } else {
+        PlaneInitialHeap::Overflow
+    });
+    let mut index = 0usize;
+    'draws: for slice in 0..slices {
+        for mip in 0..mips {
+            if index >= drawable {
+                break 'draws;
+            }
+            let placement = if index < primary_count {
+                PlaneDrawSlot::Primary(primary_slots[index])
+            } else {
+                let slot = (index - primary_count) as u32;
+                PlaneDrawSlot::Overflow {
+                    slot,
+                    rebind: slot == 0 && primary_count > 0,
+                }
+            };
+            index += 1;
+            emit(slice, mip, placement);
+        }
+    }
+}
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -2386,7 +2809,7 @@ struct PlanePass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    slots: std::sync::Arc<PlaneSlotPool>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -2420,7 +2843,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                slots: std::sync::Arc::new(PlaneSlotPool::new(PLANE_VIEWS)),
                 made: Mutex::default(),
             })
         }
@@ -2571,7 +2994,7 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
@@ -2594,23 +3017,84 @@ fn record_plane_pass(
     };
     let slice_count = u32::from(of.DepthOrArraySize);
     let mip_count = u32::from(of.MipLevels);
-    if slice_count == 0 || mip_count == 0 {
+    let Some(total) = slice_count.checked_mul(mip_count).filter(|&n| n > 0) else {
         return;
+    };
+    let (lease, overflow_count, overflow_err) = pass.slots.acquire_plan(total, |count| {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: plain shader-visible descriptor heap creation and start-handle
+        // queries; no pool mutex is held during this COM call.
+        unsafe {
+            let heap: ID3D12DescriptorHeap =
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: count,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?;
+            Ok::<_, windows::core::Error>(PlaneOverflowHeap {
+                cpu: heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                #[cfg(feature = "diagnostics")]
+                step: pass.step,
+                #[cfg(feature = "diagnostics")]
+                count,
+                heap,
+            })
+        }
+    });
+    if let Some(e) = overflow_err {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = %e,
+                slots = PLANE_VIEWS,
+                "depth planes: primary view slots are all in flight and overflow descriptor heap creation failed; remaining subresources skipped (said once)"
+            );
+        });
     }
-    // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
-    // SAFETY: an open list and live pass objects (alive for the process).
-    unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        list.SetGraphicsRootSignature(&root);
-        list.SetPipelineState(&pipeline);
-        list.IASetPrimitiveTopology(
-            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-        );
+    if overflow_count > 0 {
+        PLANE_OVERFLOW[0].fetch_add(1, Ordering::Relaxed);
+        PLANE_OVERFLOW[1].fetch_add(u64::from(overflow_count), Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                slots = PLANE_VIEWS,
+                overflow_views = overflow_count,
+                "depth planes: all primary view slots in flight; spilling remaining subresources to an on-demand overflow descriptor heap (said once)"
+            );
+        });
     }
+    let list = &host_list.list;
     let mut last_dims: (u32, u32) = (0, 0);
-    for slice in 0..slice_count {
-        for mip in 0..mip_count {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+    plan_plane_pass_draws(
+        slice_count,
+        mip_count,
+        &lease.slots,
+        overflow_count,
+        |initial| {
+            let initial_heap = match initial {
+                PlaneInitialHeap::Primary => pass.views.clone(),
+                PlaneInitialHeap::Overflow => lease
+                    .overflow
+                    .as_ref()
+                    .expect("overflow initial heap requires overflow_count > 0")
+                    .heap
+                    .clone(),
+            };
+            // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
+            // SAFETY: an open list and live pass objects; any overflow heap is held on
+            // `host_list` via `lease` until retired past GPU completion.
+            unsafe {
+                list.SetDescriptorHeaps(&[Some(initial_heap)]);
+                list.SetGraphicsRootSignature(&root);
+                list.SetPipelineState(&pipeline);
+                list.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+                );
+            }
+        },
+        |slice, mip, placement| {
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -2639,14 +3123,44 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
+            let (cpu, gpu) = match placement {
+                PlaneDrawSlot::Primary(slot) => {
+                    let offset = u64::from(slot) * u64::from(pass.step);
+                    (
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: pass.cpu + offset as usize,
+                        },
+                        D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: pass.gpu + offset,
+                        },
+                    )
+                }
+                PlaneDrawSlot::Overflow { slot, rebind } => {
+                    let overflow = lease
+                        .overflow
+                        .as_ref()
+                        .expect("overflow draw requires allocated overflow heap");
+                    if rebind {
+                        // SAFETY: an open list; `overflow.heap` is held on `host_list`
+                        // through `lease` until retired past GPU completion.
+                        unsafe {
+                            list.SetDescriptorHeaps(&[Some(overflow.heap.clone())]);
+                        }
+                    }
+                    let offset = u64::from(slot) * u64::from(pass.step);
+                    (
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: overflow.cpu + offset as usize,
+                        },
+                        D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: overflow.gpu + offset,
+                        },
+                    )
+                }
             };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
+            // SAFETY: an open list; a uniquely leased slot of our primary or overflow
+            // heap (held by `lease` on `host_list` until retired past GPU completion);
+            // live resources and objects.
             unsafe {
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
@@ -2673,8 +3187,72 @@ fn record_plane_pass(
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
-        }
+        },
+    );
+    if !lease.slots.is_empty() || lease.overflow.is_some() {
+        host_list.hold(Box::new(lease));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn arc_plane_slot_pool_spills_to_overflow_without_skipping() {
+    let pool = std::sync::Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
+    assert_eq!(pool.available(), PLANE_VIEWS as usize);
+
+    let (lease_a, ov_a, err_a) = pool.acquire_plan(250, |_| Ok::<(), &'static str>(()));
+    assert!(err_a.is_none());
+    assert_eq!(ov_a, 0);
+    assert_eq!(lease_a.slots.len(), 250);
+    assert_eq!(pool.available(), 6);
+
+    let mut mutex_unlocked = false;
+    let (lease_b, ov_b, err_b) = pool.acquire_plan(16, |n| {
+        assert_eq!(n, 10);
+        mutex_unlocked = pool.free.try_lock().is_ok();
+        Ok::<u32, &'static str>(n)
+    });
+    assert!(err_b.is_none());
+    assert!(mutex_unlocked);
+    assert_eq!(lease_b.slots.len(), 6);
+    assert_eq!(ov_b, 10);
+    assert_eq!(pool.available(), 0);
+
+    let mut initial = None;
+    let mut primary_draws = 0;
+    let mut overflow_draws = 0;
+    let mut rebinds = 0;
+    plan_plane_pass_draws(
+        4,
+        4,
+        &lease_b.slots,
+        ov_b,
+        |h| initial = Some(h),
+        |_s, _m, slot| match slot {
+            PlaneDrawSlot::Primary(_) => primary_draws += 1,
+            PlaneDrawSlot::Overflow { rebind, .. } => {
+                overflow_draws += 1;
+                if rebind {
+                    rebinds += 1;
+                }
+            }
+        },
+    );
+    assert_eq!(initial, Some(PlaneInitialHeap::Primary));
+    assert_eq!(primary_draws, 6);
+    assert_eq!(overflow_draws, 10);
+    assert_eq!(rebinds, 1);
+    drop(lease_a);
+    drop(lease_b);
+}
+
+/// Whether a barrier's `D3D12_BARRIER_SUBRESOURCE_RANGE` `sub` names every
+/// subresource (`IndexOrFirstMipLevel == u32::MAX` with `NumMipLevels == 0`).
+/// Per the D3D12 Enhanced Barriers specification, the remaining array and
+/// plane fields are ignored when `NumMipLevels == 0`.
+/// Adapted from LarpCity #252 (`2ba567bc1`, ExzoTikStyle, GPL-3.0-or-later).
+const fn is_all_subresources(sub: [u32; 6]) -> bool {
+    sub[0] == crate::barriers::WHOLE[0] && sub[1] == 0
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -2690,7 +3268,7 @@ fn record_twin_copy(
     sub: [u32; 6],
     colour: bool,
 ) -> bool {
-    let whole = sub == crate::barriers::WHOLE;
+    let whole = is_all_subresources(sub);
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
     let (from, to) = if colour {
@@ -3843,6 +4421,16 @@ enum Step {
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
 }
 
+// Submission-specific state for a closed list. Never cache replay pointers in
+// held_lately, which is valid for the recording's entire lifetime.
+#[derive(Default)]
+struct Rebound {
+    reads: Vec<crate::descriptor::host::rebind::Read>,
+    from: Option<usize>,
+    holds: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: HeldRanges,
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -3865,6 +4453,7 @@ struct Deferred {
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
     // Same lifetime as copies_held, including replays of a closed list.
     held_ranges: HeldRanges,
+    rebound: Rebound,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -3993,6 +4582,7 @@ impl Deferred {
             kept_ids,
             copies_held,
             held_ranges,
+            rebound,
             held,
             refreshed,
             textures,
@@ -4023,6 +4613,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         held_ranges.clear();
+        *rebound = Rebound::default();
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
@@ -4702,7 +5293,8 @@ impl Touch {
                     }
                 }
                 deferred.held_ranges.append_to(&mut t);
-                for &key in deferred.copies_held.keys() {
+                deferred.rebound.ranges.append_to(&mut t);
+                for &key in deferred.copies_held.keys().chain(deferred.rebound.holds.keys()) {
                     t.held.insert(key);
                 }
             }
@@ -5059,6 +5651,7 @@ pub(crate) fn arc_note_stall(frame: u64, stalled_ms: u64) {
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 const WHY_SYNC: usize = 2;
+const WHY_REBIND: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
@@ -5068,7 +5661,7 @@ const WHY_RESULTS: usize = 9;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -6627,6 +7220,7 @@ fn late_line(frames: f64) {
         // without per-command queries or enabling the full host debug log.
         if arc_relay::enabled() {
             arc_relay::report(frames);
+            crate::list::report_continuations();
             tracing::info!(
                 "Arc relay waits frames={frames:.0} total_ms={:.3} sync_ms={:.3} value_ms={:.3} stale_ms={:.3} \
                  read_ms={:.3} run_ms={:.3} list_limit_ms={:.3} results_ms={:.3} fence_ms={:.3}",
@@ -6924,6 +7518,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 fn read_backs(list: &HostList) {
     if list.has_dirty(DIRTY_ARC_RGB) {
         if let Some(obs) = &list.deferred().arc_rgb {
+            if let Some(span) = &obs.boundary {span.landed(list.id(),obs.motion_draws);}
             for sample in &obs.points { sample.landed(list.id()); }
             for data in &obs.samples { data.landed(); }
         }
@@ -7213,6 +7808,7 @@ impl Host {
 
     #[track_caller]
     fn counted_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
+        crate::arc_bench::rgb::pixels::spare::prepare(self);
         crate::made::at("host list", 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -7329,6 +7925,8 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
+                bind_spares: self.bind_spares.clone(),
+                after_full_barrier: std::sync::atomic::AtomicBool::new(false),
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -7348,6 +7946,7 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes,
+                progress: removal_watch::progress::acquire(is_compute),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -9729,6 +10328,7 @@ impl Host {
                     for (run, &i) in flight.order.iter().enumerate() {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         arc_args::chain::landed(flight.lists[i].host(), flight.number, flight.queue);
+                        flight.lists[i].host().dx11_done(flight.number,flight.queue,flight.fence,&self.fences[flight.queue]);
                         read_backs(flight.lists[i].host());
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                     }
@@ -10581,6 +11181,14 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        if !runs.is_empty() && crate::descriptor::host::rebind::active() {
+            let mut fresh = Vec::new();
+            crate::descriptor::host::rebind::handoff(|| self.settle(&mut submitted, WHY_REBIND), &mut fresh);
+            // Publish the reads before planning cross-queue dependencies.
+            for list in runs {
+                list.refresh_rebound(&mut fresh);
+            }
+        }
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -10901,6 +11509,9 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                if let Some((window,_))=list.dx11_anchor() {
+                    tracing::info!(window,list=list.id(),submission=this_submission,queue,index=i,?after,late,"Arc DX11 queued");
+                }
                 arc_chain.include(i, list);
                 lists.push(Some((*list.list).clone()));
             }
@@ -11402,6 +12013,7 @@ impl Host {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
             arc_args::chain::landed(list, this_submission, queue);
+            list.dx11_done(this_submission,queue,submitted[queue],&self.fences[queue]);
             read_backs(list);
             for &(at, what, bytes) in &list.deferred().writes {
                 what.write(at as *mut u8, bytes);
@@ -11765,6 +12377,10 @@ impl Drop for HostList {
     fn drop(&mut self) {
         self.notes.invalidate();
         self.finish_pending_close();
+        // VODKA 68bff35 (skuzadev). A retired address can be reused by a
+        // different list even if this recording never reached clear().
+        #[cfg(feature = "diagnostics")]
+        crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         if !self.compute {
             arc_direct_pool::retire(self);
         }
@@ -11902,6 +12518,14 @@ impl HostList {
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
         self.deferred().at_close.run(true);
+        // Release the deferred-state guard before querying layouts/recording copies.
+        if self.has_dirty(DIRTY_ARC_RGB) {
+            let pending = self.deferred().arc_rgb.as_mut().and_then(|o|o.boundary.take());
+            if let Some(mut span)=pending {
+                span.finish(self);
+                self.deferred().arc_rgb.as_mut().unwrap().boundary=Some(span);
+            }
+        }
         // After everything else the list records.
         self.own_back();
     }
@@ -11920,6 +12544,9 @@ impl HostList {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
+        }
+        if let Some(slot) = &self.progress {
+            slot.record(self);
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -12010,6 +12637,7 @@ impl HostList {
         self.notes.invalidate();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
+        self.after_full_barrier.store(false, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -12057,13 +12685,17 @@ impl HostList {
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
-        if dirty & DIRTY_CARD_CONSTANTS != 0
-            && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+        // Recycle completed device-local bind buffers back to the owning Host's
+        // bounded spare pools (`BindSpares`). Evicted surplus COM objects are
+        // collected and dropped strictly outside all mutexes (LarpCity #217).
+        let mut evicted: Vec<ID3D12Resource> = Vec::new();
+        if let Some((buf, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.bind_spares.put_const(buf, 1 << 20, &mut evicted);
         }
+        if let Some((buf, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.bind_spares.put_indirect(buf, cap, &mut evicted);
+        }
+        drop(evicted);
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -12295,13 +12927,14 @@ impl HostList {
             // layouts_submitted walks lists in title submission order. Check
             // the exact prefix at the dispatch, excluding later transitions.
             let checks = self.deferred().arc_rgb.as_ref().map(|o| {
-                if !o.points.is_empty() || !o.field.is_empty() {
+                if !o.points.is_empty() || !o.field.is_empty() || !o.direction.is_empty() {
                     // Order in the submission walk, never a hardware completion time.
                     static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                     let order = ORDER.fetch_add(1, Ordering::Relaxed);
                     tracing::info!(list=self.id(), order, count=o.points.len(),
                         next=crate::queue::presented().saturating_add(1), "Arc point submit");
                     for bind in &o.field { bind.log(self,order); }
+                    crate::arc_bench::rgb::pixels::direction::Event::submitted(&o.direction, self, order);
                 }
                 o.checks.clone()
             });
@@ -12438,7 +13071,7 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+        if twin.through.is_some() && !is_all_subresources(sub) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -12530,7 +13163,7 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(self, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
@@ -12656,6 +13289,8 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.rebound.reads.is_empty()
+                && deferred.rebound.holds.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -12743,12 +13378,29 @@ impl HostList {
         let end = address.checked_add(len)?;
         let room = len.checked_next_multiple_of(256)?;
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
-        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
-        if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
+        // Check/acquire outside the slot lock when allocating on spare miss so
+        // D3D12 resource creation never runs while holding `self.card_constants`.
+        let needs_buf = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        if needs_buf {
+            let buffer = match self.bind_spares.take_const(SIZE) {
+                Some(b) => b,
+                None => {
+                    let b = host.uav_buffer(Pool::Bind, SIZE)?;
+                    name(&b, || "list constants on the card".into());
+                    b
+                }
+            };
+            let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+            if c.is_none() {
+                *c = Some((buffer, 0, false));
+            } else {
+                drop(c);
+                let mut evicted = Vec::new();
+                self.bind_spares.put_const(buffer, SIZE, &mut evicted);
+                drop(evicted);
+            }
         }
+        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
         if *used + room > SIZE {
@@ -13244,32 +13896,52 @@ impl HostList {
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
-        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((buffer, cap)) = &*slot
-            && *cap >= needed
-        {
-            return Some(buffer.clone());
-        }
-        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
+        let prev = {
+            let slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((buffer, cap)) = &*slot
+                && *cap >= needed
+            {
+                return Some(buffer.clone());
+            }
+            slot.as_ref().map_or(0, |(_, cap)| *cap)
+        };
         let alloc = prev
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
-        let host = host()?;
-        let buffer = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Bind,
-            alloc,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
-        drop(slot);
+        // Try the bounded host spare pool before allocating a new D3D12 buffer
+        // (off-lock so resource creation never contends on `self.indirect_args`).
+        let (buffer, actual_cap) = match self.bind_spares.take_indirect_at_least(alloc) {
+            Some(pooled) => pooled,
+            None => {
+                let host = host()?;
+                let b = crate::heaps::buffer(
+                    &host.device,
+                    crate::heaps::Kind::Card,
+                    Pool::Bind,
+                    alloc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                )
+                .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+                name(&b, || format!("indirect arguments {alloc:#x}"));
+                (b, alloc)
+            }
+        };
+        let old = {
+            let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((existing, cap)) = &*slot
+                && *cap >= needed
+            {
+                let res = existing.clone();
+                drop(slot);
+                let mut evicted = Vec::new();
+                self.bind_spares.put_indirect(buffer, actual_cap, &mut evicted);
+                drop(evicted);
+                return Some(res);
+            }
+            slot.replace((buffer.clone(), actual_cap))
+        };
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
         }
@@ -13367,6 +14039,11 @@ impl HostList {
         } else {
             let mut deferred = self.deferred();
             if let Some((kind, from, len)) = access {
+                if deferred.rebound.from.is_some() {
+                    deferred.rebound.ranges.record(copy, kind, from, len);
+                    if deferred.copies_held.contains_key(&copy) { return false; }
+                    return deferred.rebound.holds.insert(copy, shadow.clone()).is_none();
+                }
                 deferred.held_ranges.record(copy, kind, from, len);
             }
             let first = match deferred.copies_held.entry(copy) {
@@ -13390,7 +14067,42 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let d = self.deferred();
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        d.copies_held.contains_key(&key) || d.rebound.holds.contains_key(&key)
+    }
+
+    pub(crate) fn hold_buffers(&self, log: &std::sync::Arc<crate::descriptor::host::replay::Journal<crate::shadow::Shadow>>) {
+        let mut d = self.deferred();
+        if !d.rebound.reads.iter().any(|r| r.belongs_to(log)) {
+            d.rebound.reads.push(log.begin());
+        }
+    }
+
+    // Adapted from LarpCity #6873, 4317541bd. A late flight owns its detached
+    // lists through landing. A synchronous replay replaces only its previous tail.
+    fn refresh_rebound(&self, fresh: &mut Vec<crate::descriptor::host::rebind::Refresh>) {
+        {
+            let mut d = self.deferred();
+            let Deferred { copies, refreshed, rebound, .. } = &mut *d;
+            if let Some(first) = rebound.from.take() {
+                rebound.holds.clear();
+                rebound.ranges.clear();
+                for step in copies.drain(first..) {
+                    if let Step::Refresh(s, address, len, _) = step {
+                        refreshed.remove(&(std::sync::Arc::as_ptr(&s) as usize, address, len));
+                    }
+                }
+            }
+            let before = fresh.len();
+            for read in &rebound.reads { read.collect(fresh); }
+            crate::descriptor::host::rebind::replayed(fresh.len() - before);
+            if fresh.is_empty() { return; }
+            rebound.from = Some(copies.len());
+        }
+        for (shadow, address, len) in fresh.drain(..) {
+            shadow.refresh(self, address, len, Ask::sized(crate::askwhy::Who::HeapViews, len));
+        }
     }
 
     /// The COM heap alone does not hold the resources named by its views.
@@ -13447,6 +14159,30 @@ impl HostList {
         self.deferred().held.push(thing);
     }
 
+    pub(crate) fn dx11_set(&self, span:crate::arc_bench::rgb::pixels::boundary::Span) {
+        self.mark_dirty(DIRTY_ARC_RGB);
+        self.deferred().arc_rgb.get_or_insert_with(Default::default).boundary=Some(Box::new(span));
+    }
+
+    pub(crate) fn dx11_anchor(&self)->Option<(u64,Option<u64>)>{
+        if !self.has_dirty(DIRTY_ARC_RGB) {return None;}
+        Some(self.deferred().arc_rgb.as_ref()?.boundary.as_ref()?.key())
+    }
+
+    fn dx11_done(&self, submission:u64,queue:usize,fence:u64,signal:&ID3D12Fence){
+        if let Some((window,_))=self.dx11_anchor() {
+            // SAFETY: the live queue fence is queried after the existing wait. Never block here.
+            let completed=unsafe {signal.GetCompletedValue()};
+            let valid=completed!=u64::MAX && fence>0 && completed>=fence;
+            tracing::info!(window,list=self.id(),submission,queue,fence,completed,valid,"Arc DX11 retired");
+        }
+    }
+
+    pub(crate) fn observe_direction(&self, event: crate::arc_bench::rgb::pixels::direction::Event) {
+        self.mark_dirty(DIRTY_ARC_RGB);
+        event.append(&mut self.deferred().arc_rgb.get_or_insert_with(Default::default).direction);
+    }
+
     pub(crate) fn observe_field(&self, binding: crate::arc_bench::rgb::pixels::field::Binding) {
         self.mark_dirty(DIRTY_ARC_RGB);
         binding.append(&mut self.deferred().arc_rgb.get_or_insert_with(Default::default).field);
@@ -13477,6 +14213,9 @@ impl HostList {
     }
 
     pub(crate) fn observe_rgb_layout(&self, mut check: crate::arc_bench::rgb::Check) {
+        if check.stripe() {
+            arc_args::chain::stripe_list(self);
+        }
         check.count = self.entries.lock().unwrap_or_else(|e| e.into_inner()).len();
         self.mark_dirty(DIRTY_ARC_RGB);
         self.deferred().arc_rgb.get_or_insert_with(Default::default).checks.push(check);
@@ -14392,6 +15131,63 @@ pub(crate) fn on_wine() -> bool {
     })
 }
 
+// Cache initialization can precede D3D12Core loading in a direct run.
+fn arc_vulkan_path(path: &std::path::Path, file: &str) -> bool {
+    path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file))
+        && path.parent().and_then(|d| d.file_name()).is_some_and(|n| n.eq_ignore_ascii_case("vulkan"))
+}
+
+#[test]
+fn vk04_direct_vulkan_path_only_matches_the_runtime_directory() {
+    use std::path::Path;
+    for dll in ["d3d12.dll", "d3d12core.dll"] {
+        assert!(arc_vulkan_path(Path::new(&format!("C:/qa9/VULKAN/{dll}")), dll));
+        assert!(!arc_vulkan_path(Path::new(&format!("C:/qa9/D3D12/{dll}")), dll));
+        assert!(!arc_vulkan_path(Path::new(&format!("C:/vulkan/qa9/{dll}")), dll));
+        assert!(!arc_vulkan_path(Path::new("C:/qa9/vulkan/dxgi.dll"), dll));
+    }
+}
+
+/// Whether D3D12 runs on the Vulkan translation layer (`vkd3d-proton`), either
+/// under Wine/Proton or natively on Windows via `LARP_GRAPHICS_API=vulkan` or
+/// an isolated `vulkan\d3d12core.dll` beside the executable.
+pub(crate) fn on_vkd3d() -> bool {
+    static VKD3D: OnceLock<bool> = OnceLock::new();
+    *VKD3D.get_or_init(|| {
+        if on_wine() {
+            return true;
+        }
+        if std::env::var("LARP_GRAPHICS_API")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("vulkan"))
+        {
+            return true;
+        }
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleA};
+        for (name, file) in [(c"d3d12core.dll", "d3d12core.dll"), (c"d3d12.dll", "d3d12.dll")] {
+            // SAFETY: query already loaded modules without loading another runtime.
+            let module = unsafe { GetModuleHandleA(name.as_ptr().cast()) };
+            if module.is_null() {
+                continue;
+            }
+            let mut buf = [0u16; 1024];
+            // SAFETY: the buffer is writable for exactly the supplied size.
+            let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if len > 0 && len < buf.len() {
+                let path = String::from_utf16_lossy(&buf[..len]);
+                if arc_vulkan_path(std::path::Path::new(&path), file) {
+                    return true;
+                }
+            }
+        }
+        // Delay-loaded imports. Only the isolated executable has both peers.
+        std::env::current_exe().is_ok_and(|exe| {
+            arc_vulkan_path(&exe, "AkitoXArcCore.exe")
+                && exe.with_file_name("d3d12.dll").is_file()
+                && exe.with_file_name("d3d12core.dll").is_file()
+        })
+    })
+}
+
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone. Whether every byte was
 /// written: if not, a 4 KiB piece or more was not (others may have been).
@@ -14527,6 +15323,7 @@ impl Host {
 
     #[track_caller]
     pub(crate) fn named_upload_buffer(&self, pool: Pool, size: u64, owner: &'static str) -> Option<(ID3D12Resource, *mut u8)> {
+        if self.buffer_loss.stopped() { return None; }
         let _attempt = crate::hostmem::arc_commit::upload(pool, size, owner);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
@@ -14594,6 +15391,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                self.buffer_loss.failed(&self.device, "upload", size, e.code().0);
                 tracing::warn!(error = %e, size, "host buffers: no upload buffer");
                 None
             }
@@ -14800,8 +15598,6 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
     plots: Plots,
 }
 
@@ -14817,7 +15613,6 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
-            caption: None,
             plots: Plots::new(),
         }
     }
@@ -14829,7 +15624,14 @@ impl Meter {
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
+        // LarpCity a1a377c3b2937a48799fd75423e22248ef0d9680 (#2086).
+        // Preserve the actual denominator even when a stall takes the whole interval.
         let mut times = std::mem::take(&mut self.intervals);
+        let total_us = times.iter().map(|&us| u64::from(us)).sum::<u64>();
+        if let [only] = times.as_slice() {
+            let ms = f64::from(*only) / 1e3;
+            tracing::info!("times between presents over 1 frames: shortest {ms:.1} ms, median {ms:.1}, 95th percentile {ms:.1}, 99th {ms:.1}, longest {ms:.1}; single interval; total interval {total_us} us");
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -14839,7 +15641,7 @@ impl Meter {
             };
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; total interval {total_us} us",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -14908,6 +15710,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        let _report = FrameReportGuard::enter();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -14925,12 +15728,25 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
-        let dropped = crate::draw::take_dropped() as f64 / frames;
+        let dropped_count = crate::draw::take_dropped();
+        let dropped = dropped_count as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
-        let indirect = crate::list::take_indirect() as f64 / frames;
+        let indirect_count = crate::list::take_indirect();
+        let indirect = indirect_count as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
+        let [graphics, mesh, compute, indirect_pso] = crate::draw::take_misses();
+        crate::pipeline::misses::report();
+        crate::descriptor::host::rebind::report();
+        let quad_reasons = crate::draw::take_quad_reasons();
+        let quad_fallbacks: u64 = quad_reasons.iter().sum();
+        tracing::info!(
+            interval_frames = frames as u64, dropped_count, indirect_count, quad_fallbacks,
+            ?graphics, ?mesh, ?compute, ?indirect_pso, ?quad_reasons,
+            indirect_max_spent = spent, indirect_exhausted = full,
+            "Arc exact requests per interval. PSO columns [absent, pending, refused, ready on recheck] quad adds incompatible"
+        );
         tracing::debug!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame \
              by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
@@ -15180,9 +15996,10 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} direct draws or dispatches ({making} pipelines being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::list::staged_texture_copy_line();
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -15203,40 +16020,7 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | Akito X Arc {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
-        static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
-        SETTER.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("larp-caption".into())
-                .spawn(|| {
-                    loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        }
-                    }
-                });
-        });
+        // Frame statistics stay in the log and the optional overlay.
     }
 }
 
@@ -15452,6 +16236,12 @@ impl Host {
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
             // Sample the base scene while it is in COPY_SOURCE, before any overlay.
             let scene_probe = p.meter.bench.probe(self, copy, texture, frame);
+            if crate::arc_bench::rgb::stripe_window(frame) {
+                arc_args::chain::stripe_list(copy);
+                tracing::info!(frame, list=copy.id(), sampled=scene_probe.is_some(),
+                    source_unchanged=sl_warped.is_none() && direct_warped.is_none(),
+                    "Arc stripe scene list");
+            }
             list.CopyResource(&back, copy_src);
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
@@ -16048,7 +16838,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        if !self.card_mapped_supported() {
+        if self.buffer_loss.stopped() || !self.card_mapped_supported() {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
@@ -16083,6 +16873,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                self.buffer_loss.failed(&self.device, "gpu-upload", size, e.code().0);
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
                 None
             }
@@ -16512,6 +17303,10 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_SETTEXT {
+        // SAFETY: the fallback game window owns this procedure. The string is static.
+        return unsafe { DefWindowProcW(hwnd, message, wparam, LPARAM(w!("Akito X ARC").as_ptr() as isize)) };
+    }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
@@ -16741,6 +17536,13 @@ unsafe impl Send for Windowed {}
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 /// Packed swapchain dimensions `(width << 32) | height` for borderless aspect fitting.
 pub(crate) static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Last successful swap chain size, or `(0, 0)` before creation.
+/// Adapted from LarpCity #219 (`cb9f97dc0`, GPL-3.0-or-later).
+pub(crate) fn output_size() -> (u32, u32) {
+    let size = SWAPCHAIN_SIZE.load(Ordering::Relaxed);
+    ((size >> 32) as u32, size as u32)
+}
 /// Full-monitor black backdrop window behind a letterboxed borderless game window.
 static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -17127,7 +17929,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("Akito X Arc"),
+            w!("Akito X ARC"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

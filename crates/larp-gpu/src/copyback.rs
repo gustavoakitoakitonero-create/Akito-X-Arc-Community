@@ -68,7 +68,10 @@ pub(crate) fn writes(state: u32) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+// Lifetime fix adapted for the SubmissionTail path from LarpCity #6889,
+// ExzoTikStyle, 82638cdbf5fc4e1551ac6a41a320e8ce06c4f323, GPL-3.0.
+// A pending first copy need not occur in any recording list's wrote set.
+pub(crate) struct Back(Arc<buffers::Kept>, u64, Arc<HostTexture>);
 
 // ----- Counts -----
 
@@ -270,16 +273,30 @@ pub(crate) fn behind<'a>(
     readbacks::record(list, &buffer_copies);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
+    defer_textures(last, kept, frame);
+}
+
+fn defer_textures(last: &HostList, kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>, frame: u64) {
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        if crate::host::arc_args::mesh_input::stripe_9332() {
+            static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                let sole = kept.iter().filter(|(_, src)| Arc::strong_count(src) == 1).count();
+                tracing::info!(list=last.id(), frame, batches=n, copies=kept.len(), sole,
+                    "Arc stripe copyback lifetime");
+            }
+        }
+        let pending = kept.into_iter().map(|(k, src)| Back(k, frame, src)).collect();
+        last.defer_texture_backs(pending);
     }
 }
 
 /// The copies into textures' readback buffers of a submission that has
 /// run: counted (`buffers::ran`); nothing else is done with them.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, sent, _source) in backs {
         buffers::ran(&k, sent);
     }
 }

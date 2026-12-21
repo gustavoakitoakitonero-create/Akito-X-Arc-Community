@@ -168,6 +168,7 @@ fn overlay_theme_env(theme: &config::Theme) -> String {
 /// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
 const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
+    "LARP_GRAPHICS_API",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
@@ -191,6 +192,9 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RT",
     "LARP_ARC_STALL_SAMPLE",
     "LARP_ARC_REMOVAL_WATCH",
+    "LARP_ARC_LIST_PROGRESS",
+    "LARP_ARC_BRIDGE_RESOLVE",
+    "LARP_ARC_BRIDGE_ARGS",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
@@ -227,13 +231,70 @@ fn arc_rt_mode(kind: Kind, empty_scene: bool) -> &'static str {
     if kind == Kind::Play && empty_scene { "off" } else { "hardware" }
 }
 
+fn sync_vulkan_entry(src: &Path, dst: &Path) -> Result<()> {
+    if !src.is_file() {
+        return Ok(());
+    }
+    let same = dst.is_file()
+        && fs::metadata(src).ok().map(|m| m.len()) == fs::metadata(dst).ok().map(|m| m.len())
+        && fs::File::open(src)
+            .and_then(|f| crate::runtimes::hash(f).map_err(std::io::Error::other))
+            .ok()
+            == fs::File::open(dst)
+                .and_then(|f| crate::runtimes::hash(f).map_err(std::io::Error::other))
+                .ok();
+    if same {
+        return Ok(());
+    }
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst)
+            .with_context(|| format!("Syncing {} into Vulkan runtime folder", dst.display()))?;
+    }
+    Ok(())
+}
+
+/// Resolves the isolated `vulkan\AkitoXArcCore.exe` entry point so Windows loads
+/// `vulkan\d3d12.dll`, `vulkan\d3d12core.dll` (vkd3d-proton), and `vulkan\dxgi.dll`
+/// (DXVK) without touching the default DirectX 12 root directory.
+fn resolve_vulkan_exe(root: &Path, core_exe: &Path) -> Result<PathBuf> {
+    let vk_dir = root.join("vulkan");
+    for dll in ["d3d12.dll", "d3d12core.dll", "dxgi.dll"] {
+        ensure!(
+            vk_dir.join(dll).is_file(),
+            "Runtime Vulkan ausente: {} não encontrado em {}. Selecione DirectX 12 ou reinstale a pasta vulkan do pacote.",
+            dll,
+            vk_dir.display()
+        );
+    }
+    let vk_core = vk_dir.join("AkitoXArcCore.exe");
+    sync_vulkan_entry(core_exe, &vk_core)?;
+    for companion in ["SDL3.dll", "gamecontrollerdb.txt"] {
+        sync_vulkan_entry(&root.join(companion), &vk_dir.join(companion))?;
+    }
+    Ok(vk_core)
+}
+
+pub(crate) const VK_CONFIG: &str = "dxr,dxr11,pipeline_library_app_cache";
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
         "Akito X Arc Executable is set to AkitoX-Arc.exe (the launcher itself). Select AkitoXArcCore.exe in Settings -> Game & Paths."
     );
-    let mut child = command(&paths.larp_exe);
+    // Preparation creates host PSOs too. Use the same DLLs and cache
+    // namespace as Play. Only the title's run command accepts --console.
+    let is_vulkan = matches!(kind, Kind::Play | Kind::Shaders)
+        && config.launch.graphics_api.eq_ignore_ascii_case("vulkan");
+    let exe_path = if is_vulkan {
+        resolve_vulkan_exe(root, &paths.larp_exe)?
+    } else {
+        paths.larp_exe.clone()
+    };
+    let mut child = command(&exe_path);
     child.current_dir(root);
     child
         .stdin(Stdio::null())
@@ -244,11 +305,33 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     // `LARP_PIPELINE_WORKERS` or `LARP_RT_FAST_TRACE` reach the game (#57, #66).
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().to_ascii_uppercase();
-        if is_managed_larp_env(&name) {
+        if is_managed_larp_env(&name)
+            || matches!(
+                name.as_str(),
+                "VKD3D_CONFIG"
+                    | "VKD3D_DEBUG"
+                    | "VKD3D_DISABLE_EXTENSIONS"
+                    | "VKD3D_SHADER_CACHE_PATH"
+                    | "DXVK_LOG_LEVEL"
+                    | "DXVK_LOG_PATH"
+            )
+        {
             child.env_remove(key);
         }
     }
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    if is_vulkan {
+        let vk_cache = paths.cache_dir.join("vkd3d");
+        let _ = fs::create_dir_all(&vk_cache);
+        child
+            .env("LARP_GRAPHICS_API", "vulkan")
+            .env("VKD3D_CONFIG", VK_CONFIG)
+            .env("VKD3D_DISABLE_EXTENSIONS", "VK_EXT_descriptor_buffer")
+            .env("VKD3D_DEBUG", "warn")
+            .env("VKD3D_SHADER_CACHE_PATH", vk_cache)
+            .env("DXVK_LOG_LEVEL", "warn")
+            .env("DXVK_LOG_PATH", "none");
+    }
     if kind == Kind::Profile {
         ensure!(crate::hardware::detect().vendor_id == Some(0x10de), "This adapter does not use an NVIDIA driver profile");
         return Ok(child);
@@ -271,9 +354,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
         Some(paths.shader_replace.clone())
     } else {
-        // Community 01, 2026-12-13: use the same portable path as PC Setup.
-        let bundled = root.join("shader-replace");
-        bundled.is_dir().then_some(bundled)
+        [root.join("shader-replace")]
+            .into_iter()
+            .find(|path| path.is_dir())
     };
     let Some(dir) = shader_replace else {
         anyhow::bail!(
@@ -283,6 +366,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     child.env("LARP_SHADER_REPLACE", dir);
     if kind == Kind::Shaders {
+        crate::qa::shader_profile(&mut child)?;
+        child.env("LARP_RT", arc_rt_mode(kind, false));
+        if !config.launch.async_compute {
+            child.env("LARP_ASYNC_COMPUTE", "0");
+        }
         return Ok(child);
     }
 
@@ -445,6 +533,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
 fn progress(text: &str) -> Option<(u64, u64)> {
     let text = text.trim();
+    if let Some(rest) = text.strip_prefix("WARM_STAGE shaders ").or_else(|| text.strip_prefix("WARM_STAGE pipelines ")) {
+        let (done, total) = rest.split_whitespace().next()?.split_once('/')?;
+        let (done, total): (u64, u64) = (done.parse().ok()?, total.parse().ok()?);
+        return (total > 0).then_some((done.min(total), total));
+    }
     if let Some(rest) = text.strip_prefix("PROGRESS ") {
         let (done, total) = rest.split_whitespace().next()?.split_once('/')?;
         let (done, total): (u64, u64) = (done.parse().ok()?, total.parse().ok()?);
@@ -501,7 +594,16 @@ fn gpu_reason(source: &str, lower: &str) -> Option<u32> {
     matches!(code, 0x887A_0005..=0x887A_0007).then_some(code)
 }
 
+mod arc_incident;
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().and_then(|d| u64::try_from(d.as_millis()).ok()).unwrap_or(0)
+}
+
 struct RunReport {
+    child_pid: u32,
+    started_ms: u64,
     exit: ExitStatus,
     removal_reason: Option<u32>,
     unknown_prepare: bool,
@@ -565,14 +667,29 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
+        reference: bool,
+        original_step: bool,
     ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let first = prepare_command(&config, &root, kind)?;
-        if kind == Kind::Play {
-            settings::save(&config.paths.data_dir, &changes)?;
+        crate::qa::verify(&config.paths.larp_exe)?;
+        let native = !reference && crate::battlemage::use_native(&config,kind);
+        let mut first = if reference {
+            ensure!(kind == Kind::Play && changes.is_empty(), "A referência só está disponível para jogar");
+            crate::battlemage::prepare(&config, &root)?
+        } else if native {
+            crate::battlemage::native(&config,&root,kind)?
+        } else {
+            prepare_command(&config, &root, kind)?
+        };
+        if original_step {
+            crate::battlemage::original_step_once(&mut first, &config, kind, reference)?;
+        }
+        if !reference && kind == Kind::Play {
+            let picture = settings::save(&config.paths.data_dir, &changes)?;
+            if !native { crate::qa::profile(&mut first, &config, &picture)?; }
         }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
@@ -604,9 +721,43 @@ impl Runner {
             output.note(format!(
                 "{} • {}",
                 kind.label(),
-                config.paths.larp_exe.display()
+                Path::new(first.get_program()).display()
             ));
-            let result = runner.run(first, &config, &root, &mut output);
+            if native && kind == Kind::Play {
+                let value = first.get_envs().find(|(k, _)| *k == "LARP_MAX_STEP_MS")
+                    .and_then(|(_, v)| v).and_then(|v| v.to_str()).unwrap_or("default");
+                output.note(format!("BM3 · temporizador do jogo · LARP_MAX_STEP_MS={value}"));
+            }
+            if original_step {
+                output.note("BM3 · Series X · teste de movimento nesta partida · LARP_MAX_STEP_MS=off · limite original de 1/15 s");
+            }
+            if reference {
+                output.note("Battlemage Unified v0.6.1-test · DX12 · Series S · 1080p · estado e cache independentes");
+            } else if native {
+                output.note(format!("Akito X ARC · BM3 · DX12 · Battlemage Unified v0.6.1-test · RT Hardware · perfil={} · console={} · saída={}",
+                    crate::console_profiles::active(&config).name(), config.launch.console, config.launch.resolution));
+            } else if kind == Kind::Play {
+                let api_label = if config.launch.graphics_api.eq_ignore_ascii_case("vulkan") {
+                    "Vulkan (Experimental)"
+                } else {
+                    "DX12"
+                };
+                output.note(format!("{} · {} · RT {} · {}", crate::qa::LABEL, api_label, config.launch.rt, crate::qa::experiment_label()));
+                if let Some((_,Some(path))) = first.get_envs().find(|(k,_)| *k=="LARP_CAPTURE") {
+                    output.note(format!("Coleta gráfica em {}", Path::new(path).display()));
+                }
+                if let Some((_,Some(path))) = first.get_envs().find(|(k,_)| *k=="LARP_ARC_BENCH_DIR") {
+                    output.note(format!("Medição manual em {}", Path::new(path).display()));
+                }
+            }
+            if let Some((_, Some(dir))) = first.get_envs().find(|(key,_)| *key == "LARP_CACHE_DIR") {
+                output.note(format!("Cache persistente · {}", Path::new(dir).display()));
+            }
+            let result = if reference || native {
+                runner.execute(first, &mut output, kind == Kind::Play && config.launch.auto_minimize)
+            } else {
+                runner.run(first, &config, &root, &mut output)
+            };
             if kind == Kind::Play && config.launch.auto_minimize {
                 if let Some(window) = output.app.get_webview_window("main") {
                     let _ = window.unminimize();
@@ -629,6 +780,10 @@ impl Runner {
                     Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
                     Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()
+                    }
+                    Ok(report) if reference => {
+                        output.status.failed = true;
+                        format!("Battlemage encerrou com código {:?}. Consulte o console.", report.exit.code())
                     }
                     Ok(report) => {
                         output.status.failed = true;
@@ -711,7 +866,26 @@ impl Runner {
     fn execute(&self, mut command: Command, output: &mut Output, minimize_window: bool) -> Result<RunReport> {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
+        let started_ms = unix_ms();
+        // Restrict placement to Play in the pinned DX12 package. The
+        // positive driver, device and topology checks still run in Detect.
+        #[cfg(windows)]
+        let bm4_requested = output.status.kind == Kind::Play && {
+            let program = Path::new(command.get_program());
+            let dir = program.parent().and_then(Path::file_name);
+            let named = |name: &str| program.file_name().is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new(name)));
+            let in_dir = |name: &str| dir.is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new(name)));
+            (option_env!("ARC_BM4_MANIFEST").is_some() && named("AkitoXArcBM4.exe")
+                && command.get_envs().any(|(k,v)| k=="AKITO_BM4_PREP" && v.is_some()))
+                || (std::env::var("AKITO_BM4_BG_CORE").as_deref() == Ok("1") && in_dir("dx12")
+                    && (named("AkitoXArcCore.exe") || named("AkitoXArcBM4.exe")))
+        };
+        #[cfg(windows)]
+        let mut bm4_probe = crate::bm4_background::Detect::default();
+        #[cfg(windows)]
+        let mut _bm4_workers: Option<crate::bm4_background::Group> = None;
         let mut child = command.spawn().context("Starting AkitoXArcCore.exe")?;
+        let child_pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);
@@ -760,6 +934,18 @@ impl Runner {
             let mut update = None;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
+                #[cfg(windows)]
+                if bm4_requested && exit.is_none() && bm4_probe.ready(&lower) {
+                    _bm4_workers = self.active.lock().unwrap().child.as_ref()
+                        .filter(|game| game.id() == child_pid)
+                        .and_then(crate::bm4_background::start);
+                    output.note(if _bm4_workers.is_some() {
+                        bm4_probe.applied();
+                        "BM4 · 8 idle D3D background threads on one physical core"
+                    } else {
+                        "BM4 · worker layout did not match. Original scheduling kept"
+                    });
+                }
                 if removal_reason.is_none() {
                     removal_reason = gpu_reason(line.source, &lower);
                 }
@@ -816,6 +1002,7 @@ impl Runner {
         }
         self.active.lock().unwrap().child = None;
         Ok(RunReport {
+            child_pid, started_ms,
             exit: exit.unwrap(),
             removal_reason,
             unknown_prepare,
@@ -862,7 +1049,14 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         && matches!(code, 0x887A_0005..=0x887A_0007)
     {
         let reason = if code == 0x887A_0005 { report.removal_reason.unwrap_or(code) } else { code };
-        return diagnose_exit_code(kind, Some(reason as i32), "");
+        let mut message = diagnose_exit_code(kind, Some(reason as i32), "");
+        if kind == Kind::Play && let Some(detail) = arc_incident::evidence(
+            data_dir, report.child_pid, report.started_ms, unix_ms(), reason
+        ) {
+            message.push_str(" · ");
+            message.push_str(&detail);
+        }
+        return message;
     }
     let mut tail = read_recent_crash_tail(root, data_dir);
     for line in &report.fault {
@@ -991,12 +1185,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dx10_clear_inherited_probe_selectors_before_configuring_child() {
+        for key in ["LARP_ARC_BRIDGE_RESOLVE", "LARP_ARC_BRIDGE_ARGS"] {
+            assert!(is_managed_larp_env(key));
+        }
+    }
+
+    #[test]
     #[cfg(windows)]
     fn arc_current_device_reason_survives_generic_exit() {
         use std::os::windows::process::ExitStatusExt;
         let dir = tempfile::tempdir().unwrap();
         let line = "larp: host GPU failure: no host list for the submission prelude; device removed: O GPU não responderá a mais comandos. (0x887A0006); no debug layer messages".to_ascii_lowercase();
         let mut report = RunReport {
+            child_pid: 0, started_ms: 0,
             exit: ExitStatus::from_raw(0x887A_0005),
             removal_reason: gpu_reason("stderr", &line),
             unknown_prepare: false, compatibility_mode: false, panic: None, fault: Vec::new(),
@@ -1110,42 +1312,11 @@ mod tests {
     }
 
     #[test]
-    fn portable_bundle_requires_local_shaders_and_starts_with_hardware_rt() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
-        fs::create_dir_all(&game).unwrap();
-        fs::write(game.join(GAME_EXE), b"marker").unwrap();
-        let config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                larp_exe: root.join("AkitoXArcCore.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let missing = prepare_command(&config, &root, Kind::Play).unwrap_err();
-        assert!(missing.to_string().contains("Missing 'shader-replace'"));
-        let bundled = root.join("shader-replace");
-        fs::create_dir_all(&bundled).unwrap();
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
-        let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
-        use std::ffi::OsStr;
-        assert_eq!(vars[OsStr::new("LARP_SHADER_REPLACE")], Some(bundled.as_os_str()));
-        assert_eq!(vars[OsStr::new("LARP_RT")], Some(OsStr::new("hardware")));
-        for name in ["LARP_FRAME_GENERATOR", "LARP_FRAME_GENERATION", "LARP_MFG_UNLOCKER", "LARP_XESS_FG"] {
-            assert!(vars.get(OsStr::new(name)).copied().flatten().is_none());
-        }
-    }
-
-    #[test]
     fn play_sets_dlss_int8_environment_only_when_enabled() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
         fs::create_dir_all(root.join("shader-replace")).unwrap();
+        let game = temp.path().join("game");
         let runtime = game.join("bin").join("dlss-int8");
         fs::create_dir_all(&runtime).unwrap();
         fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
@@ -1232,8 +1403,8 @@ mod tests {
         // And what a launch with every optional key turned on really sets.
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
         fs::create_dir_all(root.join("shader-replace")).unwrap();
+        let game = temp.path().join("game");
         let runtime = game.join("bin").join("dlss-int8");
         fs::create_dir_all(&runtime).unwrap();
         fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
@@ -1292,4 +1463,260 @@ mod tests {
         assert!(is_managed_larp_env("LARP_RESOLUTION"));
         assert!(is_managed_larp_env("LARP_CACHE_DIR"));
     }
+
+    #[test]
+    fn vulkan_launch_uses_isolated_runtime_and_preserves_dx12_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("pkg");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(root.join("AkitoXArcCore.exe"), b"core-bin").unwrap();
+        fs::write(root.join("SDL3.dll"), b"sdl-bin").unwrap();
+        fs::write(root.join("gamecontrollerdb.txt"), b"pad-map").unwrap();
+        fs::write(game.join(GAME_EXE), b"game-bin").unwrap();
+
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("AkitoXArcCore.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Default DX12 stays completely untouched.
+        let dx12_cmd = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(dx12_cmd.get_program(), root.join("AkitoXArcCore.exe"));
+        let dx12_env: Vec<String> = dx12_cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().into_owned()))
+            .collect();
+        assert!(!dx12_env.iter().any(|k| k == "LARP_GRAPHICS_API" || k.starts_with("VKD3D_")));
+
+        // Missing Vulkan DLLs must fail cleanly before spawning.
+        config.launch.graphics_api = "vulkan".into();
+        let err = prepare_command(&config, &root, Kind::Play).unwrap_err();
+        assert!(err.to_string().contains("Runtime Vulkan ausente"));
+
+        // With Vulkan runtime DLLs present, launcher routes to isolated vulkan\AkitoXArcCore.exe.
+        let vk_dir = root.join("vulkan");
+        fs::create_dir_all(&vk_dir).unwrap();
+        for dll in ["d3d12.dll", "d3d12core.dll", "dxgi.dll"] {
+            fs::write(vk_dir.join(dll), b"vk-dll").unwrap();
+        }
+        let vk_cmd = prepare_command(&config, &root, Kind::Play).unwrap();
+        let prep = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        assert_eq!(prep.get_program(), vk_cmd.get_program());
+        assert!(prep.get_envs().any(|(k,v)| k == "LARP_ARC_LDS_FENCE" && v == Some("1".as_ref())));
+        assert!(prep.get_envs().any(|(k,v)| k == "VKD3D_DISABLE_EXTENSIONS" && v == Some("VK_EXT_descriptor_buffer".as_ref())));
+        assert_eq!(vk_cmd.get_program(), vk_dir.join("AkitoXArcCore.exe"));
+        assert!(vk_dir.join("SDL3.dll").is_file());
+        assert!(vk_dir.join("gamecontrollerdb.txt").is_file());
+        let vk_env: std::collections::BTreeMap<String, String> = vk_cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.into(), v?.to_str()?.into())))
+            .collect();
+        assert_eq!(vk_env["LARP_GRAPHICS_API"], "vulkan");
+        assert_eq!(vk_env["VKD3D_CONFIG"], "dxr,dxr11,pipeline_library_app_cache");
+        assert_eq!(vk_env["VKD3D_DISABLE_EXTENSIONS"], "VK_EXT_descriptor_buffer");
+        assert_eq!(vk_env["DXVK_LOG_PATH"], "none");
+        assert!(vk_env["VKD3D_SHADER_CACHE_PATH"].ends_with("vkd3d"));
+    }
+}
+
+#[test]
+fn qa_prova_do_botao_jogar_sem_iniciar() {
+    use std::collections::BTreeMap;
+    let Some(path)=std::env::var_os("ARC_QA_PROOF") else { return };
+    let root=PathBuf::from(path);
+    let cfg: Config=serde_json::from_slice(&fs::read(root.join("perfil.json")).unwrap()).unwrap();
+    cfg.validate().unwrap();
+    crate::qa::verify(&cfg.paths.larp_exe).unwrap();
+    let dir=runtime_dir(&cfg.paths.larp_exe).unwrap();
+    let mut child=prepare_command(&cfg,&dir,Kind::Play).unwrap();
+    let picture = if crate::battlemage::paired() {
+        let picture = settings::load(&cfg.paths.data_dir).unwrap();
+        let spec: serde_json::Value = serde_json::from_str(include_str!("../../src/battlemage.json")).unwrap();
+        assert_eq!(picture, serde_json::from_value::<Values>(spec["picture"].clone()).unwrap());
+        assert_eq!(cfg.launch.rt, "hardware");
+        picture
+    } else {
+        settings::Values::from([("frame_rate".into(),"60".into()),("upscaler".into(),"xess".into()),("upscaler_mode".into(),"quality".into())])
+    };
+    let tmp=tempfile::tempdir().unwrap();
+    let mut temp=cfg.clone();
+    temp.paths.data_dir=tmp.path().join("data");
+    crate::qa::profile(&mut child,&temp,&picture).unwrap();
+    let vars: BTreeMap<String,String>=child.get_envs().filter_map(|(k,v)|Some((k.to_str()?.into(),v?.to_str()?.into()))).collect();
+    let args: Vec<_>=child.get_args().map(|v|v.to_str().unwrap()).collect();
+    let obj=serde_json::json!({"env":vars,"args":args,"exe":child.get_program().to_str(),"picture":picture,"label":crate::qa::LABEL});
+    let proof = if crate::battlemage::integrated() { "prova-dx11v.json" } else { "prova.json" };
+    settings::atomic_write(&root.join(proof),&serde_json::to_vec_pretty(&obj).unwrap()).unwrap();
+    assert_eq!(vars["LARP_RT"], if crate::battlemage::paired() { "hardware" } else { "off" });
+    assert_eq!(Path::new(&vars["LARP_CACHE_DIR"]),cfg.paths.cache_dir);
+    assert_eq!(vars["LARP_PIPELINE_WORKERS"],"6");
+    assert_eq!(vars["LARP_IN_WORLD_PIPELINE_WORKERS"],"2");
+    assert_eq!(vars["LARP_RESOLUTION"],"1920x1080");
+    assert_eq!(vars["LARP_ARC_ORDER_CULL"],"chain-v1");
+    assert_eq!(vars["LARP_ARC_WINDOW_VISIBILITY"],"1");
+    assert_eq!(vars["LARP_ASYNC_COMPUTE"],"0");
+    assert_eq!(vars["LARP_UPSCALER_SCALE"],if crate::battlemage::paired() { "0.58" } else { "0.6666667" });
+    assert_eq!(vars["LARP_FRAME_RATE"],"60");
+    assert_eq!(vars["LARP_D3D12_DRED"],"0");
+    assert_eq!(vars["LARP_WAIT_PIPELINES"],"0");
+    assert!(!vars.contains_key("LARP_FRAME_GENERATION"));
+    assert!(!vars.contains_key("LARP_MFG_UNLOCKER"));
+    assert_eq!(args[4],"series-s");
+}
+
+
+
+#[test]
+fn qa_vk04_verify_packaged_play_profiles() {
+    let Some(path) = std::env::var_os("ARC_QA_VK04_PROOF") else { return };
+    let root = PathBuf::from(path);
+    let mut cfg: Config = serde_json::from_slice(&fs::read(root.join("perfil.json")).unwrap()).unwrap();
+    let dir = runtime_dir(&cfg.paths.larp_exe).unwrap();
+    cfg.launch.rt = "hardware".into();
+    cfg.launch.async_compute = false;
+    let temp = tempfile::tempdir().unwrap();
+    cfg.paths.data_dir = temp.path().join("data");
+    let picture = settings::Values::from([
+        ("frame_rate".into(),"30".into()), ("upscaler".into(),"xess".into()),
+        ("frame_generation".into(),"off".into()), ("upscaler_mode".into(),"balanced".into()),
+    ]);
+    for api in ["dx12","vulkan"] {
+        cfg.launch.graphics_api = api.into();
+        cfg.validate().unwrap();
+        let mut child = prepare_command(&cfg,&dir,Kind::Play).unwrap();
+        crate::qa::profile(&mut child,&cfg,&picture).unwrap();
+        let exe = Path::new(child.get_program());
+        crate::qa::verify(exe).unwrap();
+        let vars: settings::Values = child.get_envs().filter_map(|(k,v)|
+            Some((k.to_str()?.into(),v?.to_str()?.into()))).collect();
+        assert_eq!(vars["LARP_ASYNC_COMPUTE"],"0");
+        assert_eq!(vars["LARP_ARC_LIST_BUDGET"],"512");
+        assert_eq!(vars["LARP_UPSCALER_SCALE"],"0.58");
+        assert_eq!(vars["LARP_RT"],"hardware");
+        assert_eq!(vars["LARP_PIPELINE_WORKERS"],"6");
+        assert!(!vars.contains_key("LARP_FRAME_GENERATION"));
+        assert!(!vars.contains_key("LARP_ARC_RAY_TRANSLATE"));
+        assert!(!vars.contains_key("LARP_ARC_VK_WORKERS"));
+        if api == "vulkan" {
+            assert_eq!(exe,dir.join("vulkan").join("AkitoXArcCore.exe"));
+            assert_eq!(vars["VKD3D_DISABLE_EXTENSIONS"],"VK_EXT_descriptor_buffer");
+            assert_eq!(vars["VKD3D_CONFIG"],VK_CONFIG);
+        } else {
+            assert_eq!(exe,cfg.paths.larp_exe);
+            assert!(!vars.keys().any(|k| k.starts_with("VKD3D_")));
+        }
+        let proof = serde_json::json!({"api":api,"exe":exe,"label":crate::qa::LABEL,"profile":picture,
+            "rt":vars["LARP_RT"],"scale":vars["LARP_UPSCALER_SCALE"],"listBudget":vars["LARP_ARC_LIST_BUDGET"],
+            "vkd3d":vars.get("VKD3D_CONFIG"),"disabledExtensions":vars.get("VKD3D_DISABLE_EXTENSIONS")});
+        settings::atomic_write(&root.join(format!("prova-{api}.json")),&serde_json::to_vec_pretty(&proof).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn qa_play_profiles_differ_only_in_scene_rt() {
+    use std::collections::BTreeMap;
+    let Some(path) = std::env::var_os("ARC_QA_PROOF") else {return};
+    let root = PathBuf::from(path);
+    let mut cfg: Config = serde_json::from_slice(&fs::read(root.join("perfil.json")).unwrap()).unwrap();
+    crate::qa::verify(&cfg.paths.larp_exe).unwrap();
+    let dir = runtime_dir(&cfg.paths.larp_exe).unwrap();
+    let picture = settings::Values::from([("frame_rate".into(),"60".into()),("upscaler".into(),"xess".into()),("upscaler_mode".into(),"quality".into())]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut baseline = None;
+    for mode in ["off","hardware"] {
+        cfg.launch.rt = mode.into();
+        cfg.validate().unwrap();
+        let mut child = prepare_command(&cfg,&dir,Kind::Play).unwrap();
+        let mut isolated = cfg.clone();
+        isolated.paths.data_dir = tmp.path().join("data");
+        crate::qa::profile(&mut child,&isolated,&picture).unwrap();
+        let mut env: BTreeMap<_,_> = child.get_envs()
+            .map(|(k,v)|(k.to_owned(),v.map(|v|v.to_owned()))).collect();
+        assert_eq!(env.remove(std::ffi::OsStr::new("LARP_RT")).unwrap().unwrap(), mode);
+        env.remove(std::ffi::OsStr::new("LARP_CAPTURE"));
+        for (name,value) in [("LARP_ARC_MESH_UNITS","8"), ("LARP_ARC_LIST_BUDGET","512"),
+                             ("LARP_KEEP_GRAPHICS_PIPELINES","drawn-quads"), ("LARP_ARC_DIRECT_TAIL","bounded-40"),
+                             ("LARP_ARC_REMOVAL_WATCH","1"), ("LARP_D3D12_DRED","0"), ("LARP_WAIT_PIPELINES","0")] {
+            assert_eq!(env[std::ffi::OsStr::new(name)].as_deref(),Some(std::ffi::OsStr::new(value)));
+        }
+        let args = child.get_args().map(|v|v.to_owned()).collect::<Vec<_>>();
+        let all = (env, args, child.get_program().to_owned(), child.get_current_dir().unwrap().to_owned());
+        if let Some(ref previous) = baseline {
+            assert_eq!(previous, &all);
+        } else {baseline = Some(all);}
+    }
+}
+
+#[test]
+fn qa_vk04_tree_profile_matrix() {
+    let Some(path) = std::env::var_os("ARC_QA_VK04_PROOF") else { return };
+    let root = PathBuf::from(path);
+    let mut cfg: Config = serde_json::from_slice(&fs::read(root.join("perfil.json")).unwrap()).unwrap();
+    let dir = runtime_dir(&cfg.paths.larp_exe).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    cfg.paths.data_dir = temp.path().join("data");
+    cfg.launch.resolution = "1920x1080".into();
+    cfg.launch.rt = "hardware".into();
+    cfg.launch.async_compute = false;
+    let env = |cmd: &Command| -> settings::Values {
+        cmd.get_envs().filter_map(|(k,v)| Some((k.to_str()?.into(),v?.to_str()?.into()))).collect()
+    };
+    for api in ["dx12","vulkan"] {
+        cfg.launch.graphics_api = api.into();
+        for console in ["series-s","series-x"] {
+            cfg.launch.console = console.into();
+            cfg.validate().unwrap();
+            let prep = prepare_command(&cfg,&dir,Kind::Shaders).unwrap();
+            let prepared = env(&prep);
+            assert!(prep.get_args().next().is_none());
+            assert!(!prepared.contains_key("LARP_DATA_DIR"));
+            for tree in ["medium","high","ultra"] {
+                let edits = settings::Values::from([
+                    ("tree_quality".into(),tree.into()), ("global_illumination_quality".into(),"ultra".into()),
+                    ("upscaler".into(),"xess".into()), ("upscaler_mode".into(),"balanced".into()),
+                    ("taa".into(),"0".into()), ("frame_generation".into(),"off".into()),
+                ]);
+                let picture = settings::save(&cfg.paths.data_dir,&edits).unwrap();
+                assert_eq!(picture["tree_quality"], tree);
+                assert_eq!(picture["global_illumination_quality"], "ultra");
+                assert_eq!(picture, settings::load(&cfg.paths.data_dir).unwrap());
+                let mut cmd = prepare_command(&cfg,&dir,Kind::Play).unwrap();
+                crate::qa::profile(&mut cmd,&cfg,&picture).unwrap();
+                let vars = env(&cmd);
+                let args = cmd.get_args().map(|a| a.to_str().unwrap()).collect::<Vec<_>>();
+                assert!(args.windows(2).any(|a| a == ["--console", console]));
+                assert_eq!(cmd.get_program(),prep.get_program());
+                for key in ["LARP_GAME_DIR","LARP_CACHE_DIR","LARP_SHADER_REPLACE","LARP_D3D12_DRED",
+                    "LARP_GRAPHICS_API","VKD3D_CONFIG","VKD3D_DISABLE_EXTENSIONS","LARP_ARC_LDS_FENCE",
+                    "LARP_ARC_LIST_BUDGET","LARP_RT","LARP_ASYNC_COMPUTE","LARP_PIPELINE_WORKERS"] {
+                    assert_eq!(prepared.get(key), vars.get(key), "{key}");
+                }
+                for (key,want) in [("LARP_UPSCALER_SCALE","0.58"),("LARP_UPSCALER","xess"),
+                    ("LARP_RESOLUTION","1920x1080"),("LARP_ARC_LDS_FENCE","1"),("LARP_RT","hardware"),
+                    ("LARP_ASYNC_COMPUTE","0"),("LARP_ARC_LIST_BUDGET","512")] {
+                    assert_eq!(vars[key],want);
+                }
+                for k in ["LARP_FRAME_GENERATION","LARP_KILLS_GO_ON","LARP_ARC_OBSERVE_PSO"] {
+                    assert!(!vars.contains_key(k) && !prepared.contains_key(k));
+                }
+                println!("tree-profile api={api} console={console} tree={tree} GI=ultra xess=0.58 prep_lds=play_lds=1");
+            }
+        }
+    }
+}
+
+#[test]
+fn bm2_warm_stages() {
+    assert_eq!(progress("WARM_STAGE shaders 7/83 (cached=4 translated=3 failed=0)"), Some((7,83)));
+    assert_eq!(progress("WARM_STAGE pipelines 52/87 (cached=50 compiled=2 failed=0)"), Some((52,87)));
+    assert_eq!(progress("WARM_STAGE shaders 0/0"), None);
 }

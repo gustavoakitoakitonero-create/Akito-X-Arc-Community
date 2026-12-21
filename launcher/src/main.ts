@@ -1,3 +1,7 @@
+import visual from './visual.json'
+import battlemage from './battlemage.json'
+import { activeProfile, consoleChoices, effectiveStep, estimateVram, profileName } from './consoleProfiles'
+import { pipelineStats, type PipelineStats } from './pipelineStats'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
@@ -30,7 +34,7 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
-import { arcLabel, arcPreset, type ArcMode } from './arc'
+import { arcLabel, arcPreset, arcVisibility, type ArcMode } from './arc'
 import { LAUNCHER_LANGUAGES, getLanguage, setLanguage, t } from './i18n'
 import {
   applyThemeToDocument,
@@ -135,6 +139,7 @@ let process: ProcessStatus | undefined
 let starting = false
 let stopping = false
 let runtimeBusy = false
+let profileBusy = false
 let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
 
@@ -180,6 +185,10 @@ let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
 
 let pendingPipelines: number | null = null
+let cacheStats: PipelineStats = {}
+let queueActivity: number | null = null
+let intervalQuads: number | null = null
+let intervalDrops: number | null = null
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
 let shaderPipelineSum = 0
@@ -527,6 +536,10 @@ function scheduleColorSave(): void {
 
 function resetLiveMetrics(kind: ProcessKind): void {
   pendingPipelines = null
+  cacheStats = {}
+  queueActivity = null
+  intervalDrops = null
+  intervalQuads = null
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
   if (kind === 'shaders') {
     shaderStats = { translated: null, total: null, cached: null, pipelines: null }
@@ -537,8 +550,26 @@ function resetLiveMetrics(kind: ProcessKind): void {
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
   if (process?.active && process.kind === 'play') {
-    const queue = text.match(/without a host pipeline \((\d+) being made\)/)
+    const queue = text.match(/(?:without a host pipeline|direct draws or dispatches) \((\d+) (?:pipelines )?being made\)/)
     if (queue) pendingPipelines = Number(queue[1])
+    const stats = pipelineStats(text)
+    if (stats) {
+      cacheStats.loaded = stats.loaded ?? cacheStats.loaded
+      cacheStats.compiled = stats.compiled ?? cacheStats.compiled
+      cacheStats.failed = stats.failed ?? cacheStats.failed
+      updateHeroLiveReadout()
+    }
+    if (text.includes('Arc queue activity')) {
+      const busy = text.match(/\bqueue_active_pct=(\d+)\b/)
+      queueActivity = busy && Number(busy[1]) <= 100 ? Number(busy[1]) : null
+    }
+    if (text.includes('Arc exact requests per interval')) {
+      const direct = text.match(/\bdropped_count=(\d+)\b/)
+      const indirect = text.match(/\bindirect_count=(\d+)\b/)
+      const quad = text.match(/\bquad_fallbacks=(\d+)\b/)
+      intervalQuads = quad ? Number(quad[1]) : null
+      intervalDrops = direct && indirect ? Number(direct[1]) + Number(indirect[1]) : null
+    }
     if (text.includes('every queued one is made')) {
       pendingPipelines = 0
       updateHeroLiveReadout()
@@ -614,7 +645,7 @@ function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
       return ready
-        ? `Akito X Arc v${boot?.appVersion ?? ''} · ${esc(t("Quick settings save automatically and apply when the game starts."))}`
+        ? `Akito X Arc v${esc(boot?.appVersion ?? '')} · ${config.launch.graphicsApi === 'vulkan' ? 'Vulkan (Experimental)' : 'DX12'} · RT ${esc(t(config.launch.rt === 'hardware' ? 'Hardware' : 'Empty scene'))}`
         : t("Two steps: point Akito X Arc at the game and at AkitoXArcCore.exe. Everything else is set up for you.")
     case 'Setup':
       return t("Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.")
@@ -914,6 +945,19 @@ function updateHeroLiveReadout(): void {
   if (!show) return
 
   const elapsedEl = el('telemetry-elapsed')
+  const active = el('telemetry-active')
+  if (active) active.textContent = queueActivity != null ? String(queueActivity) + '%' : '—'
+  const mask = el('telemetry-quads')
+  if (mask) mask.textContent = intervalQuads?.toLocaleString(getLanguage()) ?? '—'
+  const drops = el('telemetry-drops')
+  if (drops) drops.textContent = intervalDrops?.toLocaleString(getLanguage()) ?? '—'
+  for (const key of ['loaded', 'compiled', 'failed'] as const) {
+    const output = el('telemetry-' + key)
+    if (output) {
+      output.textContent = cacheStats[key]?.toLocaleString(getLanguage()) ?? '—'
+      output.classList.toggle('cache-alert', key === 'failed' && (cacheStats.failed ?? 0) > 0)
+    }
+  }
   const queue = el('telemetry-queue')
   if (queue) queue.textContent = pendingPipelines?.toLocaleString(getLanguage()) ?? '—'
   const fpsEl = el('telemetry-fps')
@@ -1055,6 +1099,97 @@ function renderXessBannerOnPlay(): string {
     </div>`
 }
 
+function profilesAvailable(): boolean {
+  return boot.bm2 && config.launch.graphicsApi === 'dx12' && !config.launch.legacyDx12
+}
+
+function consoleHint(): string {
+  if (!profilesAvailable()) return t("Which Xbox the game runs as. Series S asks less of the GPU.")
+  return getLanguage() === 'pt-BR'
+    ? 'Series S usa a referência BM2. PS5 Pro aplica ajustes gráficos sobre Series X. Cada perfil guarda sua imagem e resolução.'
+    : 'Series S uses the BM2 baseline. PS5 Pro applies visual settings to Series X. Each profile saves its own picture and resolution.'
+}
+
+function consoleSelector(disabled = false): string {
+  if (!profilesAvailable()) {
+    return renderSegmentedHtml('option', 'console', config.launch.console, consoleChoices.slice(0, 2), disabled)
+  }
+  const pt = getLanguage() === 'pt-BR'
+  const id = activeProfile(config.launch)
+  const estimate = estimateVram(id, config.launch.resolution, values, hardware?.vramBytes)
+  const format = (mib: number) => (mib / 1024).toFixed(1).replace('.', pt ? ',' : '.') + ' GiB'
+  const label = estimate
+    ? (pt ? 'VRAM estimada' : 'Estimated VRAM') + ' ≈ ' + format(estimate.mib)
+    : pt ? 'Selecione uma resolução para estimar a VRAM.' : 'Select a resolution to estimate VRAM.'
+  const warning = estimate?.warning ? (pt ? 'Acima da referência de ' : 'Above reference of ') + format(estimate.limit) : ''
+  const b580 = hardware?.vendorId === 0x8086 && hardware?.deviceId === 0xe20b
+  const step = effectiveStep(id, config.launch.gameStep, b580)
+  const recommended = effectiveStep(id, 'auto', b580)
+  const stepLabel = (v: string) => v === '100ms' ? '100 ms' : v === 'original' ? (pt ? '66,7 ms' : '66.7 ms') : '250 ms'
+  const choices = (['original', '100ms', 'battlemage'] as const).map(v => ({
+    value: v, label: stepLabel(v),
+    title: v === 'original' ? (pt ? 'Original do jogo. Pode causar câmera lenta abaixo de 15 FPS.' : 'Original timer. May slow down below 15 FPS.')
+      : v === '100ms' ? (pt ? 'Em teste. Pode causar câmera lenta abaixo de 10 FPS.' : 'Under test. May slow down below 10 FPS.')
+      : (pt ? 'Battlemage. Na Series X, barcos apareceram no céu.' : 'Battlemage. Airborne boats observed on Series X.'),
+  }))
+  const restore = (pt ? 'Restaurar ' : 'Restore ') + profileName(id)
+  return `<div class="bm3-selector">
+    ${renderSegmentedHtml('option', 'console', id, [...consoleChoices], disabled)}
+    <div class="bm3-meta"><span>${esc(label)}</span>
+      <button type="button" data-action="bm3-reset"${disabled ? ' disabled' : ''}>${esc(restore)}</button>
+    </div>
+    ${warning ? `<small class="bm3-warning">${esc(warning)}</small>` : ''}
+    <div class="bm3-time">
+      <div class="bm3-meta"><span>${pt ? 'Passo máximo do jogo' : 'Max game time step'}</span>
+        <button type="button" data-action="bm3-auto-step"${disabled ? ' disabled' : ''}>Auto · ${stepLabel(recommended)}</button>
+      </div>
+      ${renderSegmentedHtml('option', 'gameStep', step, choices, disabled)}
+      ${step === '100ms' ? `<small>${pt ? 'Em teste · pode desacelerar abaixo de 10 FPS.' : 'Under test · may slow down below 10 FPS.'}</small>`
+        : step === 'original' ? `<small>${pt ? 'Pode desacelerar abaixo de 15 FPS.' : 'May slow down below 15 FPS.'}</small>`
+        : id !== 'series-s' ? `<small class="bm3-warning">${pt ? 'Barcos suspensos observados na Series X.' : 'Airborne boats observed on Series X.'}</small>` : ''}
+    </div>
+  </div>`
+}
+
+async function switchConsole(id: string, reset = false): Promise<boolean> {
+  const pt = getLanguage() === 'pt-BR'
+  if (profileBusy || !boot.bm2 || !consoleChoices.some(choice => choice.value === id)) return false
+  if (isBusyProcess() || runtimeBusy) {
+    setNotice(pt ? 'Aguarde o fim da sessão para trocar de perfil.' : 'Wait for the session to finish before changing profiles.', true)
+    return false
+  }
+  const wasInert = app.inert
+  profileBusy = true
+  app.inert = true
+  try {
+    await flushSettingWrites()
+    await Promise.all([configQueue, settingsQueue])
+    settingsRequest++
+    const next = structuredClone(config)
+    if (reset && id === 'series-s') Object.assign(next.launch, { graphicsApi: 'dx12', legacyDx12: false })
+    const selected = await invoke<{ config: Config; values: Values }>('switch_console', { config: next, id, reset })
+    config = selected.config
+    values = selected.values
+    flashSaved((pt ? 'Perfil salvo · ' : 'Profile saved · ') + profileName(activeProfile(config.launch)))
+    return true
+  } catch (error) {
+    setNotice(error, true)
+    return false
+  } finally {
+    profileBusy = false
+    app.inert = wasInert
+    if (tab === 'Play') renderPane()
+    else refreshSettingsViewPreservingFocus()
+  }
+}
+
+function requireXboxForBackend(): boolean {
+  if (!config.launch.consolePro) return false
+  setNotice(getLanguage() === 'pt-BR' ? 'Selecione Series S ou Series X antes de trocar de renderizador.' : 'Select Series S or Series X before switching renderers.', true)
+  refreshSettingsViewPreservingFocus()
+  return true
+}
+
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
 
@@ -1071,11 +1206,26 @@ function renderQuickGraphicsInner(): string {
     ${renderArcProfile(true)}
     <div class="quick-grid">
       ${row(
+        t('Graphics API'),
+        t(config.launch.graphicsApi === 'vulkan'
+          ? 'Vulkan 1.4 (Experimental) active for the next game with isolated pipeline cache.'
+          : 'DirectX 12 native backend active for the next game.'),
+        renderSegmentedHtml('option', 'graphicsApi', config.launch.graphicsApi || 'dx12', [
+          { value: 'dx12', label: 'DirectX 12' },
+          { value: 'vulkan', label: 'Vulkan (Experimental)' },
+        ]),
+      )}
+      ${row(
         t("Console profile"),
-        t("Which Xbox the game runs as. Series S asks less of the GPU."),
-        renderSegmentedHtml('option', 'console', config.launch.console, [
-          { value: 'series-s', label: 'Series S' },
-          { value: 'series-x', label: 'Series X' },
+        consoleHint(),
+        consoleSelector(),
+      )}
+      ${row(
+        t('Ray tracing (RT)'),
+        t(config.launch.rt === 'hardware' ? 'Hardware DXR enabled for the next game.' : 'Empty scene for diagnostics. Reflections and lighting can change.'),
+        renderSegmentedHtml('option', 'rt', config.launch.rt, [
+          { value: 'hardware', label: 'Hardware' },
+          { value: 'off', label: 'Empty scene' },
         ]),
       )}
       ${row(t('Resolution'), t('Size of the game window.'), renderResolutionSelectHtml('quick-resolution'))}
@@ -1136,6 +1286,27 @@ function updateFactsBar(): void {
   if (bar) bar.innerHTML = renderFactsBarInner()
 }
 
+function renderBattlemage(): string {
+  if (!boot.bm2 && (!boot.battlemage || hardware?.vendorId !== 0x8086 || hardware.deviceId !== 0xe20b)) return ''
+  const pt = getLanguage() === 'pt-BR'
+  const dx = config.launch.graphicsApi === 'dx12'
+  const integrated = boot.bm2 && dx && !config.launch.legacyDx12
+  const backend = integrated ? 'Battlemage · DirectX 12 · ' + profileName(activeProfile(config.launch)) : dx ? 'DX11V · DirectX 12' : 'Vulkan'
+  return `<section class="bm-choice">
+    <div><strong>Akito X ARC</strong> <span>${backend}</span>
+      <p>${integrated
+        ? pt ? 'Battlemage integrado com XeSS e RT por hardware.' : 'Integrated Battlemage with XeSS and hardware RT.'
+        : pt ? 'O botão Jogar usa o núcleo anterior.' : 'Play uses the previous backend.'}</p>
+    </div>
+    <div class="bm-actions">
+      ${boot.bm2 && dx ? `<button type="button" class="btn sm" data-action="bm-toggle">${pt ? 'Usar' : 'Use'} ${integrated ? 'DX11V' : 'Battlemage'}</button>` : ''}
+      <button type="button" class="btn sm" data-action="bm-profile" title="Series S · 1080p · XeSS Balanced · GI High · 60 FPS max. · FG off">${pt ? 'Padrão B580 · S' : 'B580 default · S'}</button>
+      ${integrated && activeProfile(config.launch) === 'series-x' ? `<button type="button" class="btn sm" data-action="bm3-original-step" title="${pt ? 'Somente nesta partida. Abaixo de 15 FPS o tempo pode avançar mais devagar.' : 'One session only. Below 15 FPS game time may slow down.'}">${pt ? 'Jogar · Teste de barcos (66,7 ms)' : 'Play · Boat test (66.7 ms)'}</button>` : ''}
+      ${boot.battlemage ? `<button type="button" class="btn sm" data-action="bm-reference">${pt ? 'Testar original' : 'Test original'}</button>` : ''}
+    </div>
+  </section>`
+}
+
 function renderPlay(): string {
   if (!ready) {
     return `
@@ -1164,6 +1335,16 @@ function renderPlay(): string {
           <span class="live-stat-label">${esc(t("Pending pipelines"))}</span>
           <span class="live-stat-val" id="telemetry-queue">—</span>
         </div>
+        <div class="arc-interval">
+          <span title="${esc(t('Time with work queued, estimated from fences'))}">${esc(t('GPU queue active'))} <b id="telemetry-active">—</b></span>
+          <span title="${esc(t('Direct and indirect calls dropped in the last interval'))}">${esc(t('Calls dropped this interval'))} <b id="telemetry-drops">—</b></span>
+          <span title="${esc(t('Draws using the base pipeline instead of the pixel mask in the last interval'))}">${esc(t('Mask fallbacks'))} <b id="telemetry-quads">—</b></span>
+        </div>
+        <div class="arc-interval">
+          <span>${esc(t('PSOs from cache'))} <b id="telemetry-loaded">—</b></span>
+          <span>${esc(t('PSOs created without cache'))} <b id="telemetry-compiled">—</b></span>
+          <span>${esc(t('Cache write failures'))} <b id="telemetry-failed">—</b></span>
+        </div>
       </section>
         <div class="shader-drawer" id="shader-drawer" aria-label="${esc(t("Shader preparation"))}" hidden>
           <div class="shader-drawer-top">
@@ -1188,6 +1369,7 @@ function renderPlay(): string {
           </dl>
         </div>
 
+      ${renderBattlemage()}
       <section class="quick-card" aria-label="${esc(t("Quick graphics settings"))}">
         <div class="section-head">
           <h2 class="section-title">${esc(t("Quick settings"))}</h2>
@@ -1290,7 +1472,11 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
-  if (field.control === 'segmented' && field.choices) {
+  if (field.key === 'console' && profilesAvailable()) {
+    desc = consoleHint()
+    cellClass += ' wide'
+    controlHtml = consoleSelector(dim.disabled)
+  } else if (field.control === 'segmented' && field.choices) {
     controlHtml = renderSegmentedHtml(
       'option',
       field.key,
@@ -1404,20 +1590,27 @@ function renderArcProfile(compact = false): string {
   const modeButtons = modes.map(([mode, label]) =>
     `<button type="button" class="btn sm" data-action="arc-${mode}" aria-pressed="${ready && settingValue('upscaler_mode') === mode}" title="${esc(info)}">${esc(t(label))}</button>`
   ).join('')
+  const reference = hardware.vendorId === 0x8086 && hardware.deviceId === 0xe20b && !compact
+    ? '<button type="button" class="btn sm" data-action="arc-visibility" title="' +
+      esc(pt ? 'Mantém o console e a API. Full HD, XeSS Equilibrado, iluminação Ultra, árvores Médias, RT por hardware. FG e computação assíncrona desligados. Distância e descarte voltam ao padrão do jogo.'
+        : 'Keep console and API. Full HD, XeSS Balanced, Ultra GI, Medium trees, hardware RT. Disable FG and async compute. Reset distance and culling to game defaults.') +
+      '">' + (pt ? 'Referência B580' : 'B580 baseline') + '</button>' : ''
   const install = !compact && runtime === 'Missing' && config.paths.larpExe
     ? `<button type="button" class="btn sm primary" data-runtime="xess"${runtimeBusy || isBusyProcess() ? ' disabled' : ''}>${pt ? 'Instalar XeSS' : 'Install XeSS'}</button>`
     : ''
   return `<section class="arc-profile${compact ? ' arc-compact' : ''}" aria-label="Intel Arc">
     <div class="arc-line"><strong>${esc(arcLabel(hardware) + (hardware.driverVersion ? " · Driver " + hardware.driverVersion : ""))}</strong>
-      <span class="arc-tech">XeSS SR · DX12 · ${status}</span>
+      <span class="arc-tech">XeSS SR · ${config.launch.graphicsApi === 'vulkan' ? 'Vulkan' : 'DX12'} · ${status}</span>
     </div>
     ${compact ? '' : `<p>${esc(info)}</p>`}
-    <div class="arc-buttons"><span class="arc-tech">XeSS SR</span>${modeButtons}${install}</div>
+    <div class="arc-buttons"><span class="arc-tech">XeSS SR</span>${modeButtons}${reference}${install}</div>
+    ${hardware.vendorId === 0x8086 && hardware.deviceId === 0xe20b
+      ? '<button type="button" class="btn sm" data-action="arc-visual">ARC Visual Stability · Experimental · ' + (pt ? 'Limite de 30 FPS' : '30 FPS cap') + '</button>' : ''}
     ${compact ? '' : `<div class="arc-keys">${controls}</div>`}
   </section>`
 }
 
-async function applyArcPreset(mode: ArcMode): Promise<void> {
+async function applyArcPreset(mode: ArcMode | 'visibility' | 'visual' | 'battlemage'): Promise<void> {
   if (!hardware?.intelArc) return
   if (isBusyProcess() || runtimeBusy) {
     setNotice(getLanguage() === 'pt-BR' ? 'Aguarde o encerramento da sessão ou instalação.' : 'Wait for the session or installation to finish.', true)
@@ -1427,12 +1620,24 @@ async function applyArcPreset(mode: ArcMode): Promise<void> {
     setNotice(getLanguage() === 'pt-BR' ? 'Configure a pasta de dados antes de aplicar o perfil.' : 'Choose a data directory first.', true)
     return
   }
-  const patch = arcPreset(mode)
+  const paired = mode === 'visibility' || mode === 'visual' || mode === 'battlemage'
+  if (paired && (hardware.vendorId !== 0x8086 || hardware.deviceId !== 0xe20b)) return
+  if (boot.bm2 && mode === 'battlemage') {
+    await switchConsole('series-s', true)
+    return
+  }
+  if (boot.bm2 && mode === 'visual' && activeProfile(config.launch) !== 'series-s') {
+    if (!profilesAvailable() || !await switchConsole('series-s')) return
+  }
+  const preset = mode === 'battlemage' ? battlemage : mode === 'visual' ? visual : arcVisibility()
+  const patch = paired ? preset.picture : arcPreset(mode)
+  if (paired) Object.assign(config.launch, preset.launch)
   config.launch.dlssInt8 = 'off'
   Object.assign(values, patch)
   Object.assign(pendingSettingWrites, patch)
   refreshSettingsViewPreservingFocus()
-  await Promise.all([saveConfig(), flushSettingWrites('Intel Arc · XeSS SR · ' + t(formatChoiceLabel(mode)))])
+  if (boot.bm2 && tab === 'Play') renderPane()
+  await Promise.all([saveConfig(), flushSettingWrites(mode === 'battlemage' ? 'Akito · Battlemage Compatibility · GI High · XeSS Balanced' : mode === 'visual' ? 'ARC Visual Stability · DX12 · XeSS Quality · 30 FPS max.' : mode === 'visibility' ? 'Intel Arc B580 · 1080p · XeSS · GI Ultra' : 'Intel Arc · XeSS SR · ' + t(formatChoiceLabel(mode)))])
 }
 
 function renderUpscalingCallout(): string {
@@ -2781,6 +2986,7 @@ async function refreshReady(): Promise<void> {
 }
 
 async function refreshSettings(report = false): Promise<void> {
+  if (profileBusy) return
   if (savingCount > 0 || Object.keys(pendingSettingWrites).length > 0 || !config.paths.dataDir) return
   const request = ++settingsRequest
   try {
@@ -2852,8 +3058,8 @@ async function pickPath(key: keyof Paths): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
-  if (isBusyProcess() || runtimeBusy) return
+async function launchProcess(kind: ProcessKind, reference = false, originalStep = false): Promise<void> {
+  if (profileBusy || isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
   starting = true
   resetLiveMetrics(kind)
@@ -2863,7 +3069,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   try {
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    await invoke<void>('start_process', { config, kind, changes: {}, reference, originalStep })
   } catch (error) {
     telemetry.startedAt = null
     setNotice(error, true)
@@ -2995,11 +3201,24 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
  * ============================================================================ */
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  if (profileBusy) return
+  if (key === 'console' && profilesAvailable()) {
+    void switchConsole(String(value))
+    return
+  }
+  if (key === 'graphicsApi' && value !== 'dx12' && requireXboxForBackend()) return
+  if (profilesAvailable() && ((key === 'rt' && value !== 'hardware') || (key === 'asyncCompute' && value))) {
+    setNotice(getLanguage() === 'pt-BR' ? 'Battlemage requer RT por hardware e Async Compute desligado. Use DX11V para alterar essas opções.' : 'Battlemage requires hardware RT and async compute off. Use DX11V to change these options.', true)
+    refreshSettingsViewPreservingFocus()
+    return
+  }
   Object.assign(config.launch, { [key]: value })
   if (key === 'console') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
-  const valStr = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const label = key === 'gameStep' ? (getLanguage() === 'pt-BR' ? 'Passo máximo do jogo' : 'Max game time step')
+    : key === 'resolution' ? 'Resolution' : field?.label ?? key
+  const valStr = key === 'gameStep' ? ({ '100ms': '100 ms', original: '66,7 ms', battlemage: '250 ms', auto: 'Auto' }[String(value)] ?? 'Auto')
+    : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${t(label)} · ${t(valStr)}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
 }
@@ -3080,6 +3299,7 @@ async function resetActiveSettingsTab(): Promise<void> {
   const resetKeys = (keys: string[]) => {
     let launchChanged = false
     for (const key of keys) {
+      if (profilesAvailable() && ['console', 'consolePro', 'graphicsApi', 'rt', 'legacyDx12', 'asyncCompute'].includes(key)) continue
       if (key === 'resolution') {
         config.launch.resolution = boot.defaultLaunch.resolution
         launchChanged = true
@@ -3182,8 +3402,12 @@ async function applySetupFix(id: string): Promise<boolean> {
       const preset = recommendedPreset()
       if (preset) {
         if (config.launch.console !== preset.console) {
-          config.launch.console = preset.console
-          await saveConfig('Console: Series S')
+          if (profilesAvailable()) {
+            if (!await switchConsole(preset.console)) return false
+          } else {
+            config.launch.console = preset.console
+            await saveConfig('Console: Series S')
+          }
         }
         dropNativeOnSeriesS()
         if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
@@ -3429,6 +3653,34 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       drawSettingsTabContent()
       break
     }
+    case 'bm3-auto-step':
+      if (profilesAvailable()) setLaunchOptionValue('gameStep', 'auto')
+      break
+    case 'bm3-original-step':
+      if (profilesAvailable() && activeProfile(config.launch) === 'series-x') await launchProcess('play', false, true)
+      break
+    case 'bm3-reset':
+      if (profilesAvailable()) await switchConsole(activeProfile(config.launch), true)
+      break
+    case 'bm-toggle':
+      if (profileBusy || requireXboxForBackend()) break
+      if (!boot.bm2 || isBusyProcess() || runtimeBusy || config.launch.graphicsApi !== 'dx12') break
+      config.launch.legacyDx12 = !config.launch.legacyDx12
+      await saveConfig(config.launch.legacyDx12 ? 'DX11V · DirectX 12' : 'BM3 · DirectX 12')
+      renderPane()
+      break
+    case 'bm-reference':
+      if (boot.battlemage) await launchProcess('play', true)
+      break
+    case 'bm-profile':
+      if (boot.bm2 || boot.battlemage) await applyArcPreset('battlemage')
+      break
+    case 'arc-visual':
+      await applyArcPreset('visual')
+      break
+    case 'arc-visibility':
+      await applyArcPreset('visibility')
+      break
     case 'arc-quality':
     case 'arc-balanced':
     case 'arc-performance':
@@ -3644,7 +3896,7 @@ function wireEvents(): void {
           refreshSettingsViewPreservingFocus()
         } else {
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
-          setLaunchOptionValue(key as keyof LaunchOptions, defVal)
+          if (defVal !== undefined) setLaunchOptionValue(key as keyof LaunchOptions, defVal)
         }
       } else if (button.dataset.logFilter) {
         logFilter = button.dataset.logFilter as LogFilter
@@ -4189,6 +4441,10 @@ async function main(): Promise<void> {
     localStorage.setItem('akitoxarc.setupSeen', '1')
   } catch {
     // No storage: skip the first-run jump.
+  }
+  if (boot.bm2 && !boot.notice) {
+    await initialChecks
+    if (ready) setupSeen = true
   }
   if (!setupSeen) selectTab('Setup')
   else void refreshSetup()

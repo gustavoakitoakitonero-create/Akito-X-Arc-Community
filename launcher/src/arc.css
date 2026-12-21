@@ -76,3 +76,47 @@
   width: min(300px, 42vw);
   max-width: 100%;
 }
+
+
+.arc-interval {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 6px 20px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 8px 16px;
+  font-size: 12px;
+  background: var(--raise);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.arc-interval b { margin-left: 4px; color: var(--ok); }
+.arc-interval b.cache-alert { color: var(--danger, #ff917e); }
+
+.bm-choice {
+  display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+  padding: 14px 18px; border-radius: 12px;
+  background: var(--surface); border: 1px solid var(--border);
+}
+.bm-choice > div:first-child { flex: 1 1 310px; }
+.bm-choice strong { font-size: 14px; }
+.bm-choice span { color: var(--accent); font-size: 11px; margin-left: 5px; }
+.bm-choice p { color: var(--fg-muted); font-size: 12px; margin: 5px 0 0; line-height: 1.45; }
+.bm-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.bm-actions [data-action="bm-reference"] { color: var(--accent); border-color: var(--accent); }
+
+/* BM3: the same selector is used in Quick Graphics and Settings. */
+.bm3-selector { display: grid; gap: 7px; min-width: 0; max-width: 100%; }
+.bm3-selector .segmented { display: flex; flex-wrap: wrap; }
+.bm3-selector .seg-btn { flex: 1 0 auto; padding-inline: 10px; }
+.bm3-meta { display: flex; gap: 4px 12px; justify-content: space-between; align-items: baseline; flex-wrap: wrap; font-size: 11px; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.bm3-meta button { background: none; padding: 2px 0; color: var(--accent); border: none; font: inherit; cursor: pointer; }
+.bm3-meta button:hover { text-decoration: underline; }
+.bm3-warning { color: var(--warning, #f5bc73); font-size: 11px; }
+.quick-item:has(.bm3-selector) { flex-wrap: wrap; row-gap: 10px; }
+.quick-item:has(.bm3-selector) .quick-copy { flex: 1 1 190px; }
+.quick-pair:has(.bm3-selector) { max-width: 100%; }
+
+.bm3-time { display: grid; gap: 5px; padding-top: 7px; border-top: 1px solid var(--border); }
+.bm3-time small { font-size: 11px; line-height: 1.35; color: var(--fg-muted); }
+.bm3-time .bm3-warning { color: var(--warning, #f5bc73); }

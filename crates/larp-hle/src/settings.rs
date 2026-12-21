@@ -183,7 +183,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
-            "3" if s.target == Target::Upscaler => Some(3.0),
+            "3" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -753,13 +753,19 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let xess_active = xess_is_selected(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        let effective = match o.written() {
+            Some(v) => Some((v, false)),
+            None if xess_active && o.def.key == "taa" && was != 0.0 => Some((0.0, true)),
+            None => None,
+        };
+        match effective {
             None => {
                 if first
                     || o.title.is_none()
@@ -768,19 +774,28 @@ pub unsafe fn applying(block: *mut u8) {
                     o.title = Some(was);
                 }
             }
-            Some(v) => {
+            Some((v, auto_xess_taa)) => {
                 if first {
                     o.title = Some(was);
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
                 if first {
-                    ours.push(format!(
-                        "{} {} (the title's {})",
-                        o.def.key,
-                        o.number(v),
-                        o.number(was)
-                    ));
+                    if auto_xess_taa {
+                        ours.push(format!(
+                            "{} {} (auto off for XeSS; the title's {})",
+                            o.def.key,
+                            o.number(v),
+                            o.number(was)
+                        ));
+                    } else {
+                        ours.push(format!(
+                            "{} {} (the title's {})",
+                            o.def.key,
+                            o.number(v),
+                            o.number(was)
+                        ));
+                    }
                 }
                 if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
                     println!(
@@ -800,6 +815,13 @@ pub unsafe fn applying(block: *mut u8) {
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
+        if std::env::var("LARP_ARC_WINDOW_VISIBILITY").as_deref() == Ok("1") {
+            // SAFETY: this first apply still has exclusive access to the title block.
+            let inputs = unsafe { visibility_inputs(block, &s.opts) };
+            if !inputs.is_empty() {
+                println!("settings       Arc visibility input v1 {inputs}");
+            }
+        }
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {
@@ -809,6 +831,46 @@ pub unsafe fn applying(block: *mut u8) {
             }
         );
     }
+}
+
+// Read the block after individual and composite overrides, including the
+// untouched title defaults. The first-apply log alone lists only overrides.
+// This is the manager input, not confirmation that a draw consumed a field.
+unsafe fn visibility_inputs(block: *const u8, opts: &[Opt]) -> String {
+    const KEYS: [&str; 15] = [
+        "water_quality", "water_reflection_ssr", "directional_shadow_quality",
+        "rt_dynamic_shadows", "volumetrics_quality",
+        "global_illumination_quality", "lighting_quality", "reflection_quality",
+        "imposter_quality", "tree_quality", "tree_tessellation_enabled",
+        "small_cull_threshold", "lod_scale", "grass_lod", "texture_streaming_quality",
+    ];
+    KEYS.iter().filter_map(|key| {
+        let opt = opts.iter().find(|o| o.def.key == *key)?;
+        let original = opt.title?;
+        // SAFETY: applying supplies its live settings block and the table target.
+        let actual = unsafe { get(block, opt.def.target) }?;
+        let source = if opt.env.is_some() {
+            "env"
+        } else if opt.written().is_some() {
+            "explicit"
+        } else if is_draw_scale_controlled(key) && draw_scale_value(opts).is_some() {
+            "scale"
+        } else {
+            "title"
+        };
+        Some(format!("{key}={original}>{actual}@{source}"))
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether Intel XeSS SR (`Target::Upscaler == 3`) is selected for this run.
+/// When XeSS SR handles temporal reconstruction, leaving the title's default
+/// console `taa = 2` active duplicates temporal AA and triggers
+/// `DXGI_ERROR_INVALID_CALL (0x887A0001)` on Intel Arc B580 unless disabled.
+fn xess_is_selected(opts: &[Opt]) -> bool {
+    opts.iter()
+        .find(|o| matches!(o.def.target, Target::Upscaler))
+        .and_then(|o| o.written())
+        .is_some_and(|v| v as u32 == larp_gpu::dlss::XESS)
 }
 
 /// The output this run's first settings apply made current.
@@ -1182,8 +1244,15 @@ mod tests {
         assert_eq!(listed_within(800, 600), (1280, 720));
     }
 
+    mod visibility_profiles {
+        include!("settings/visibility_profiles.rs");
+    }
+
+    static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn ray_reconstruction_changes_live_and_saves_from_picture_menu() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let def = SETTINGS.iter().find(|setting| setting.target == Target::RayReconstruction).unwrap();
         let path = std::env::temp_dir().join(format!("larp-rr-menu-{}.ini", std::process::id()));
         let contents = "[picture]\nray_reconstruction = off\n";
@@ -1223,5 +1292,42 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn arc_xess_auto_disables_default_title_taa_without_overriding_explicit_choice() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let upscaler = SETTINGS.iter().find(|s| s.key == "upscaler").unwrap();
+        let taa = SETTINGS.iter().find(|s| s.key == "taa").unwrap();
+        let xess_idx = parse(upscaler, "xess").unwrap();
+        let taa_one = parse(taa, "1").unwrap();
+
+        // XeSS selected + taa left at default (None) -> auto-disables title's taa=2 to 0.
+        let mut block = vec![0u8; BLOCK_SIZE];
+        unsafe { put(block.as_mut_ptr(), taa.target, 2.0) };
+        *state() = Some(State {
+            path: std::path::PathBuf::new(),
+            file: file::File::parse(""),
+            opts: vec![
+                Opt { def: upscaler, wanted: xess_idx, running: xess_idx, queued: None, title: None, env: None },
+                Opt { def: taa, wanted: None, running: None, queued: None, title: None, env: None },
+            ],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+        unsafe { applying(block.as_mut_ptr()) };
+        assert_eq!(unsafe { get(block.as_ptr(), taa.target) }, Some(0.0));
+
+        // Explicit user taa=1 is preserved even with XeSS selected.
+        unsafe { put(block.as_mut_ptr(), taa.target, 2.0) };
+        state().as_mut().unwrap().opts[1].wanted = taa_one;
+        state().as_mut().unwrap().opts[1].running = taa_one;
+        state().as_mut().unwrap().applied = false;
+        unsafe { applying(block.as_mut_ptr()) };
+        assert_eq!(unsafe { get(block.as_ptr(), taa.target) }, Some(1.0));
+
+        *state() = None;
     }
 }

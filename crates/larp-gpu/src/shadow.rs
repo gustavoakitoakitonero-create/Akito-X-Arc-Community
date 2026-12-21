@@ -2201,6 +2201,7 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        let Some(offset) = self.offset_in(address) else { return };
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
         self.place.asked(ask.who());
         // The layer's card buffer: only held.
@@ -2208,7 +2209,7 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
+        let len = len.min(self.len - offset);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
@@ -2218,10 +2219,11 @@ impl Shadow {
     /// or holds this copy whose card buffer is the layer's.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn refresh_asked(self: &Arc<Self>, list: &HostList, address: u64, len: u64) -> bool {
+        let Some(offset) = self.offset_in(address) else { return false };
         if self.owned {
             return list.holds_copy(self);
         }
-        let len = len.min(self.start + self.len - address);
+        let len = len.min(self.len - offset);
         list.refresh_asked(self, address as usize, len as usize)
     }
 
@@ -2284,13 +2286,14 @@ impl Shadow {
     /// by the engine's size (`crate::rootsize`). Keeps the copy alive until
     /// the list is reset.
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        let Some(offset) = self.offset_in(address) else { return };
         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
         self.place.asked(ask.who());
         if self.owned {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
+        let len = len.min(self.len - offset);
         list.defer_exact(self, address as usize, len as usize, ask);
     }
 
@@ -2534,12 +2537,12 @@ impl Shadow {
     /// one is a buffer of its own with no heap to place in: its views off
     /// its elements are left null. Unordered views off an element are not
     /// made here at all (`crate::descriptor::host` `buffer_uav`).
-    pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    pub(crate) fn on_element(&self, address: u64, element: u64, retry: &mut bool) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
         if element == 0 {
             return None;
         }
-        let offset = address.checked_sub(self.start)?;
+        let offset = self.offset_in(address)?;
         let line = 1u64 << 16;
         // 65,536 mod `element` repeats within `element` lines; line 0 is the
         // copy's own buffer.
@@ -2553,7 +2556,12 @@ impl Shadow {
         if let Some(buffer) = made.iter().find(|m| m.0 == k) {
             return Some((buffer.1.clone(), offset - from, bytes));
         }
-        let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
+        let Some(buffer) = host().and_then(|gpu| gpu.uav_buffer_from(&lines.heap, from, bytes)) else {
+            // LarpCity #6873. A transient placement failure does not prove
+            // this view is incompatible with the grid.
+            *retry = true;
+            return None;
+        };
         let pool = if self.fed { crate::hostmem::Pool::FedHeap } else { crate::hostmem::Pool::Copies };
         crate::hostmem::placed_view(pool, &buffer, bytes, &lines.heap, from, crate::hostmem::arc_ranges::Kind::Alias);
         crate::host::name(&buffer, || {
@@ -4600,11 +4608,8 @@ fn owned_upload_held(
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
                 let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
+                crate::copyback::readbacks::upload_snapshot(rb, &mut beside);
                 into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
@@ -5788,7 +5793,7 @@ fn arc_window_alias_book() {
     let mut shadow = Shadow::new(buffer, data, va, base, tile * 3);
     shadow.lines = lines;
     shadow.window = true;
-    let (alias, offset, width) = shadow.on_element(base + tile + 12, 12).unwrap();
+    let (alias, offset, width) = shadow.on_element(base + tile + 12, 12, &mut false).unwrap();
     assert_eq!((offset, width), (12, 2 * tile));
     // SAFETY: independent COM reference to the alias.
     let at = unsafe { alias.GetGPUVirtualAddress() };

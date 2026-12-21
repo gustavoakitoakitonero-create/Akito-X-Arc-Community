@@ -577,13 +577,16 @@ impl Recording {
                             inner.published = Some((std::time::Instant::now(), SHARD.get()));
                         }
                         drop(inner);
-                        give_back(kept);
-                        if !refs.is_empty() {
-                            release_refs(refs);
-                        }
-                        if wake {
-                            self.moved.notify_all();
-                        }
+                        // A waiter may already observe done without a signal.
+                        // Keep the detached references alive through publication.
+                        super::arc_completion::finish(wake, wake_before_recycle,
+                            || self.moved.notify_all(),
+                            || {
+                                give_back(kept);
+                                if !refs.is_empty() {
+                                    release_refs(refs);
+                                }
+                            });
                         let Some(next_chunk) = next_chunk else {
                             return;
                         };
@@ -921,6 +924,20 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             "Arc: slow list batch on submitting thread");
     }
     final_out
+}
+
+fn wake_before_recycle() -> bool {
+    static EARLY: OnceLock<bool> = OnceLock::new();
+    *EARLY.get_or_init(|| {
+        let enabled = submit_profile()
+            && std::env::var("LARP_ARC_VK_WAKE").as_deref() == Ok("closed-v1")
+            && crate::host::initialized_arc_b580() == Some(true)
+            && crate::host::on_vkd3d();
+        if enabled {
+            tracing::info!("VK04: closed lists notify before recycling");
+        }
+        enabled
+    })
 }
 
 fn submit_profile() -> bool {

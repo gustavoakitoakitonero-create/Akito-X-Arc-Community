@@ -7,6 +7,9 @@ use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::sync::{Mutex, OnceLock};
 
+mod related;
+pub(crate) use related::{generation_mark, report_related};
+
 const LIVE: usize = 32768;
 // PID 12096 had already retired 70,843 buffers at removal. Keep a
 // bounded metadata-only history, never a reference to a heap or resource.
@@ -37,6 +40,8 @@ pub(crate) enum Kind {
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     id: u64,
+    first: u64,
+    last: u64,
     base: u64,
     width: u64,
     pool: Pool,
@@ -75,6 +80,7 @@ impl Entry {
 struct Book {
     cap: usize,
     history: usize,
+    clock: u64,
     next: u64,
     missed: u64,
     evicted: u64,
@@ -88,6 +94,7 @@ impl Book {
         Self {
             cap,
             history,
+            clock: 0,
             next: 0,
             missed: 0,
             evicted: 0,
@@ -107,11 +114,14 @@ impl Book {
             return None;
         }
         self.next += 1;
+        self.clock += 1;
         // A recycled slot cannot be retired by an earlier generation's ticket.
         let slot = self.free.pop()?;
         let id = (self.next << 16) | u64::from(slot);
         self.live[slot as usize] = Some(Entry {
             id,
+            first: self.clock,
+            last: 0,
             base,
             width,
             pool,
@@ -142,6 +152,8 @@ impl Book {
     }
     fn release(&mut self, id: u64) {
         if let Some(mut item) = self.take(id) {
+            self.clock += 1;
+            item.last = self.clock;
             item.released = Some((crate::host::started(), crate::host::finished()));
             if self.recent.len() == self.history {
                 self.recent.pop_front();
@@ -168,6 +180,7 @@ impl Drop for Ticket {
             && let Ok(mut book) = w.lock()
         {
             book.release(self.0.get());
+            related::PUBLISHED.store(book.clock, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -201,6 +214,7 @@ pub(crate) fn linked(
     let entry = book.live[id.get() as u16 as usize].as_mut()?;
     entry.heap = heap;
     entry.offset = offset;
+    related::PUBLISHED.store(book.clock, std::sync::atomic::Ordering::Release);
     Some(Ticket(id))
 }
 pub(crate) fn cancel(ticket: &Option<Ticket>) {

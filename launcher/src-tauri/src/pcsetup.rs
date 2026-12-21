@@ -460,9 +460,9 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
     if !config.paths.shader_replace.as_os_str().is_empty() {
         return config.paths.shader_replace.is_dir().then(|| config.paths.shader_replace.clone());
     }
-    // Community 01, 2026-12-13: portable packages never fall back to the build machine.
-    let bundled = root.join("shader-replace");
-    bundled.is_dir().then_some(bundled)
+    [root.join("shader-replace")]
+        .into_iter()
+        .find(|p| p.is_dir())
 }
 
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs

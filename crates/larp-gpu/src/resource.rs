@@ -326,19 +326,6 @@ pub(crate) fn target_format(format: u32) -> u32 {
     format
 }
 
-/// Whether the host copy of the title texture `this` is in a stand-in
-/// format ([`target_format`]): its texels are not laid out as the title's.
-pub(crate) fn stands_in(this: This) -> bool {
-    if this.is_null() {
-        return false;
-    }
-    let own = pc_format(resource(this).desc.format);
-    target_format(own) != own
-        && host_resource(this)
-            // SAFETY: a live resource.
-            .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
-}
-
 /// Depth textures the title also asks unordered access for (the console
 /// allows both; the host copy loses the unordered access): how many were
 /// made, and how often such a texture was bound as the depth target,
@@ -384,7 +371,7 @@ pub(crate) struct Twin {
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
-    /// [`twin_plane_resource`]) since they were made: what shaders write a
+    /// [`Twin::view_texture`]) since they were made: what shaders write a
     /// twin through. For the memory line ([`census`]): twins made with
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
@@ -426,24 +413,15 @@ pub(crate) fn twin_resource<'a>(
     twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
 }
 
-/// The texture of the twin of the depth plane of `this`, a depth texture
-/// with a stencil plane, for the unordered access views of that plane.
-pub(crate) fn twin_plane_resource<'a>(
-    this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
+impl Twin {
+    /// Borrow the UAV target from the same retained generation as the
+    /// descriptor. A plane exists only on depth-stencil twins.
+    pub(crate) fn view_texture(&self, plane: bool) -> Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+        let target = if plane { self.plane.as_ref()? } else { &self.colour };
+        #[cfg(feature = "diagnostics")]
+        self.asked[usize::from(plane)].store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(&target.texture)
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
-    #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -472,7 +450,9 @@ fn twin_texture(
     // is R8 typeless.
     const WITH_STENCIL: [u32; 2] = [19, 44];
     const R8_TYPELESS: u32 = 60;
-    let typeless = family(pc_format(desc.format));
+    // Decide on the original format before reducing to the typeless
+    // family. R16 colour members are not promoted depth textures.
+    let typeless = family(depth_storage(pc_format(desc.format), desc.flags, arc_depth32()));
     let stencil = WITH_STENCIL.contains(&typeless);
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
         TWINS[1].fetch_add(1, Relaxed);
@@ -631,7 +611,9 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
     let host = host_resource(this)?;
-    let own = pc_format(resource(this).desc.format);
+    let desc=&resource(this).desc;
+    let raw=pc_format(desc.format);
+    let own = if promoted_desc(desc) { 40 } else { raw };
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
     // A stand-in target is typed.
@@ -675,6 +657,10 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -1137,6 +1123,15 @@ pub(crate) struct HostTexture {
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
     flags: u32,
+    /// The host texture's DXGI format, as made (a description never changes):
+    /// read in place of asking the texture (`GetDesc`) on every texture copy.
+    format: u32,
+    /// Retained with this exact host generation, including when the title
+    /// address is reused. Native D32 and layer-owned textures stay false.
+    pub(crate) promoted_from_d16: bool,
+    /// The title format required a wider host render target.
+    pub(crate) stand_in: bool,
+    pub(crate) requested_depth_uav: bool,
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1606,6 +1601,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         );
     }
     let mut host = HostTexture::new(texture, layout);
+    host.promoted_from_d16 = promoted_desc(&r.desc);
+    let original = pc_format(r.desc.format);
+    host.stand_in = host.format != original && host.format == target_format(original);
+    host.requested_depth_uav = r.desc.flags & 6 == 6;
     host.filled = fills(&r.desc);
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
@@ -1886,6 +1885,10 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 }
 
 impl HostTexture {
+    #[cfg(test)]
+    pub(crate) fn copyback_test_texture(tex: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Self {
+        Self::new(tex, windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32)
+    }
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1900,6 +1903,10 @@ impl HostTexture {
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
+            format: u32::try_from(desc.Format.0).unwrap_or(0),
+            promoted_from_d16: false,
+            stand_in: false,
+            requested_depth_uav: false,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2022,6 +2029,11 @@ impl HostTexture {
         self.flags
     }
 
+    /// The host texture's DXGI format ([`HostTexture::format`]).
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
     /// Whether its contents come from title memory: the host GPU neither
     /// renders to it nor writes it (no target, depth or unordered access
     /// flag), as `crate::texture::title_written` asks the texture.
@@ -2108,19 +2120,28 @@ pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
-/// The host GPU's copy of a title resource, if it has one: made now if
-/// this is the texture's first use ([`Hosted`]). Asking is a use; what must
-/// not count as one asks `host_made`.
-pub(crate) fn host_resource<'a>(
+/// The host GPU's copy of a title texture and its cached DXGI format,
+/// avoiding per-copy `GetDesc()` calls on the common direct copy path.
+/// Adapted from LarpCity #262 (`abffd3829`, ExzoTikStyle, GPL-3.0-or-later).
+pub(crate) fn host_resource_and_format<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> {
     if this.is_null() {
         return None;
     }
     let (host, _) = hosted(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some((unsafe { &*std::ptr::from_ref(&host.texture) }, host.format()))
+}
+
+/// The host GPU's copy of a title resource, if it has one: made now if
+/// this is the texture's first use ([`Hosted`]). Asking is a use; what must
+/// not count as one asks `host_made`.
+pub(crate) fn host_resource<'a>(
+    this: This,
+) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    host_resource_and_format(this).map(|(texture, _)| texture)
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -2223,7 +2244,7 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     if d.flags & DEPTH != 0 {
         d.flags &= !UNORDERED;
     }
-    d.format = pc_format(d.format);
+    d.format = depth_storage(pc_format(d.format),d.flags,arc_depth32());
     const TARGET: u32 = 1;
     if d.flags & (TARGET | UNORDERED) != 0 {
         d.format = target_format(d.format);
@@ -2280,6 +2301,7 @@ fn host_texture(
         // SAFETY: the title passes a whole clear value.
         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
         value[0] = pc_format(value[0]);
+        if d.flags & 2 != 0 { value[0]=arc_dsv(value[0]); }
         if d.flags & (TARGET | UNORDERED) != 0 {
             value[0] = target_format(value[0]);
         }
@@ -2316,7 +2338,7 @@ fn host_texture(
         return Some((texture, Box::default()));
     };
     let device = host.device10()?;
-    let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
+    let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title, promoted_desc(desc));
     if !casts.is_empty() && crate::formatviews::casting().is_none() {
         crate::formatviews::add(crate::formatviews::N::NoCap, 1);
         casts.clear();
@@ -2601,6 +2623,9 @@ impl Drop for Resource {
                 }
             }
         }
+        // LarpCity #6889 (ExzoTikStyle). Stop future first-copy acquisition
+        // before retirement. Already deferred copies hold their own source.
+        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.made.take();
         #[cfg(feature = "diagnostics")]
         if made
@@ -2635,7 +2660,6 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
@@ -2834,7 +2858,7 @@ pub(crate) extern "system" fn create_at_address(
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
             // (The title gives an object at an address no castable list.)
             let casts = if crate::formatviews::casting().is_some() {
-                crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
+                crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[], false)
             } else {
                 Vec::new()
             };
@@ -3484,3 +3508,75 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+// QA.8, opt-in only. Adapted from LarpCity daa8e617bdc84e17a608d626458172fa0eb133d1
+// (#6591, #3990, GPL-3.0-or-later). Never change the title's byte layout.
+pub(crate) fn arc_depth32() -> bool {
+    static REQUEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = *REQUEST.get_or_init(||std::env::var("LARP_ARC_D16_TEST").as_deref()==Ok("1"));
+    if !asked || crate::host::initialized_arc_b580()!=Some(true) || crate::host::on_vkd3d() {return false;}
+    static MSG: std::sync::Once=std::sync::Once::new();
+    MSG.call_once(||tracing::info!("B580 QA.9 D16 to D32 enabled for depth resources and PSOs"));
+    true
+}
+// A native R32 typeless texture and a promoted D16 look identical to
+// GetDesc(). Only the retained title description distinguishes them.
+fn promoted_desc(desc: &ResourceDesc) -> bool {
+    arc_depth32() && is_d16_depth(desc)
+}
+
+fn is_d16_depth(desc: &ResourceDesc) -> bool {
+    let raw = pc_format(desc.format);
+    depth_storage(raw, desc.flags, true) != raw
+}
+
+pub(crate) fn promoted_placed_depth(words: &[u32; 14]) -> bool {
+    if !arc_depth32() { return false; }
+    // SAFETY: same 56-byte title layout as placed_host_desc, with no
+    // alignment assumption about the descriptor array.
+    let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    is_d16_depth(&desc)
+}
+
+#[test]
+fn vk04_depth_promotion_uses_the_title_format() {
+    const _: () = assert!(std::mem::size_of::<ResourceDesc>() == 56);
+    for format in 0..=191 {
+        for flags in 0..16 {
+            let mut words = [0u32; 14];
+            words[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            words[8] = format;
+            words[12] = flags;
+            // SAFETY: same descriptor layout as placed_host_desc.
+            let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            assert_eq!(is_d16_depth(&desc), flags & 2 != 0 && matches!(format, 53 | 55));
+        }
+    }
+}
+
+fn depth_storage(f:u32, flags:u32, on:bool)->u32 {
+    if !on || flags & 2 == 0 {return f;}
+    match f {53=>39,55=>40,_=>f}
+}
+pub(crate) fn arc_depth_view(f:u32,on:bool)->u32 {
+    if !on {return f;}
+    match f {54|56=>41,55=>40,57=>42,_=>f}
+}
+pub(crate) fn arc_dsv(f:u32)->u32 {
+    if f==55 && arc_depth32(){40}else{f}
+}
+#[test]
+fn qa8_depth_family_only() {
+    for fmt in 0..=191 {
+        assert_eq!(depth_storage(fmt,2,false),fmt);
+        assert_eq!(depth_storage(fmt,5,true),fmt);
+        assert_eq!(arc_depth_view(fmt,false),fmt);
+        if !matches!(fmt,53|55) {assert_eq!(depth_storage(fmt,6,true),fmt);}
+    }
+    assert_eq!(depth_storage(53,6,true),39);
+    assert_eq!(depth_storage(55,2,true),40);
+    assert_eq!(arc_depth_view(55,true),40);
+    assert_eq!(arc_depth_view(54,true),41);
+    assert_eq!(arc_depth_view(56,true),41);
+    assert_eq!(arc_depth_view(57,true),42);
+}

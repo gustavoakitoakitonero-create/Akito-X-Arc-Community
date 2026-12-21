@@ -17,7 +17,14 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+pub(crate) mod replay;
+pub(crate) mod rebind;
+mod buffer_pass;
+mod buffer_read;
+
 pub(crate) struct HostHeap {
+    pub(crate) bindings: Option<rebind::Bindings>,
+    pub(crate) buffer_pass: buffer_pass::BufferPass,
     owner: std::sync::Weak<HostHeap>,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -538,6 +545,8 @@ impl HostHeap {
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let h = std::sync::Arc::new_cyclic(|owner| HostHeap {
+            bindings: (!sampler && rebind::requested()).then(Default::default),
+            buffer_pass: Default::default(),
             owner: owner.clone(),
             heap,
             cpu,
@@ -1452,6 +1461,7 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        if let Some(b) = &self.bindings { b.written(index, None); }
         made.set(0);
         if let Some(slot) = self.made_ready.get(index as usize) {
             slot.store(0, std::sync::atomic::Ordering::Release);
@@ -2086,6 +2096,7 @@ impl HostHeap {
                 made.set(0);
                 self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.make_null(index);
+                if let Some(b) = &self.bindings { b.written(index, None); }
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
@@ -2147,6 +2158,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
+            if let Some(b) = &self.bindings { b.written(index, None); }
             self.note_buffer(index, Some(&view));
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
@@ -2234,7 +2246,21 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make(&view, self.cpu(index))
+                let mut retry = false;
+                let result = make_inner(&view, self.cpu(index), &mut retry).map(|(k, shift, resolved)| {
+                    if let Some(b) = &self.bindings && let Some((found, _, _)) = resolved {
+                        b.written(index, Some(found.shared()));
+                    }
+                    (k, shift)
+                });
+                // Do not publish a transient null in made_ready. The next
+                // mirror retries under this slot's stripe even for the same key.
+                if result.is_none() && retry {
+                    made.set(0);
+                    static RETRY_LOG: std::sync::Once = std::sync::Once::new();
+                    RETRY_LOG.call_once(|| tracing::warn!(index, "buffer alias placement deferred until next mirror"));
+                }
+                result
             };
             let stand_in = if kept.is_none() && !self.sampler {
                 neutral_for(&view, self.cpu(index))
@@ -2515,10 +2541,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    buffer_read::elements(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -2578,21 +2601,12 @@ pub(crate) fn buffer_copy_watched(
     if len == 0 {
         return None;
     }
-    let extent = buffer_extent(view);
-    let end = address.saturating_add(len);
-    let watch = extent.map_or((address, end), |(base, width)| {
-        (base.min(address), base.saturating_add(width.max(1)).max(end))
-    });
-    if let Some((base, width)) = extent
-        // (The console is lax: a view may begin past its buffer's end.)
-        && address >= base
-        && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::found(base, width)
-    {
-        return Some((Some(((shadow, address, len), (base, width))), watch));
-    }
-    let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
-    Some((found, watch))
+    Some(buffer_read::watched(
+        (address, len),
+        buffer_extent(view),
+        crate::shadow::found,
+        |shadow| shadow.span(),
+    ))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -2607,10 +2621,7 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     } else {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    buffer_read::elements(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The host resource a slot made by [`make`] views, if any.
@@ -2947,6 +2958,7 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 fn buffer_srv(
+    retry: &mut bool,
     address: u64,
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
@@ -2956,7 +2968,7 @@ fn buffer_srv(
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
+    let (on_grid, shift) = buffer_srv_on_attempt(&shadow, address, len, desc, at, retry)?;
     let kept = on_grid.unwrap_or_else(|| shadow.buffer.clone());
     Some((Some(kept), shift, Some((shadow, address, len))))
 }
@@ -3026,15 +3038,27 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
 /// `crate::shadow::Shadow::on_element`: the fed heap's heap, or a loose
 /// window's heap of its own for stride-12 views — issue #266), and the
 /// bytes its raw view begins early by.
+#[cfg(test)]
 pub(crate) fn buffer_srv_on(
+    shadow: &crate::shadow::Shadow,
+    address: u64,
+    len: u64,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Option<ID3D12Resource>, u32)> {
+    buffer_srv_on_attempt(shadow, address, len, desc, at, &mut false)
+}
+
+fn buffer_srv_on_attempt(
     shadow: &crate::shadow::Shadow,
     address: u64,
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    retry: &mut bool,
 ) -> Option<(Option<ID3D12Resource>, u32)> {
     use buffer_null as w;
-    let offset = shadow.offset(address);
+    let offset = shadow.offset_in(address)?;
     #[cfg(feature = "diagnostics")]
     let title_format = desc.Format;
     // A structured view, or the title's raw view, as a raw view from the
@@ -3081,7 +3105,7 @@ pub(crate) fn buffer_srv_on(
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
-            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+            let grid = (element > 0).then(|| shadow.on_element(address, element, retry)).flatten();
             let Some((grid, at, bytes)) = grid else {
                 // Only a previously null, typed float3 in the fed heap.
                 // Never route a UAV, structured/raw view or unknown format here.
@@ -3375,7 +3399,8 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32],
+        promoted: impl FnOnce() -> bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -3406,6 +3431,11 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
             .find(|&&(s, _)| s == format.0 as u32)
     {
         format.0 = linear as i32;
+    }
+    if own == 39 && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+        && let Some(f) = format.as_deref_mut()
+        && matches!(f.0, 54..=57) && promoted() {
+        f.0 = crate::resource::arc_depth_view(f.0 as u32, true) as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
@@ -3501,6 +3531,7 @@ fn stores(format: u32, unordered: bool) -> bool {
 fn twin_uav(
     twin: &ID3D12Resource,
     desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    promoted: bool,
 ) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
     // SAFETY: a live resource.
     let d = unsafe { twin.GetDesc() };
@@ -3546,12 +3577,83 @@ fn twin_uav(
     // None, typeless and depth formats (R16: 0, 53, 55; R32: 0, 39, 40),
     // and those of a depth-stencil format's depth plane (19 to 21, 44 to
     // 46), for the twin of such a plane.
-    desc.Format.0 = match (desc.Format.0, d.Format.0) {
+    desc.Format.0 = twin_format(desc.Format.0, d.Format.0, promoted);
+    Some(desc)
+}
+
+fn twin_format(view: i32, storage: i32, promoted: bool) -> i32 {
+    match (view, storage) {
+        (53 | 55, 39) if promoted => 41,
+        (54 | 56 | 57, 39) if promoted => crate::resource::arc_depth_view(view as u32, true) as i32,
         (0 | 53 | 55 | 19..=21 | 44..=46, 53) => 56,
         (0 | 39 | 40 | 19..=21 | 44..=46, 39) => 41,
         (other, _) => other,
+    }
+}
+
+#[test]
+fn vk04_twin_view_requires_original_depth16() {
+    for (f, promoted) in [(53, 41), (54, 41), (55, 41), (56, 41), (57, 42)] {
+        assert_eq!(twin_format(f, 39, true), promoted);
+        assert_eq!(twin_format(f, 39, false), f);
+    }
+    assert_eq!(twin_format(55, 53, false), 56);
+    assert_eq!(twin_format(0, 39, false), 41);
+    assert_eq!(twin_format(21, 39, false), 41);
+    assert_eq!(twin_format(46, 53, false), 56);
+}
+
+fn retained_twin_view<'a>(
+    pair: &'a crate::resource::Twin,
+    desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    promoted: bool,
+) -> Option<(&'a ID3D12Resource, D3D12_UNORDERED_ACCESS_VIEW_DESC)> {
+    let colour = pair.view_texture(false)?;
+    if let Some(view) = twin_uav(colour, desc, promoted) {
+        return Some((colour, view));
+    }
+    // Depth plane of a depth-stencil texture, not a D16 promotion.
+    let plane = pair.view_texture(true)?;
+    Some((plane, twin_uav(plane, desc, false)?))
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn test_depth_views(resource: crate::object::This) -> (DXGI_FORMAT, DXGI_FORMAT) {
+    let (depth, twins) = crate::resource::host_side(resource).unwrap();
+    assert!(depth.requested_depth_uav);
+    let mut srv = DXGI_FORMAT_R16_UNORM;
+    assert!(fits(&depth.texture, Some(&mut srv), false, depth.casts(),
+        || depth.promoted_from_d16));
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R16_UNORM,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        ..Default::default()
     };
-    Some(desc)
+    let (twin, mut uav) = retained_twin_view(twins.as_deref().unwrap(), Some(&desc), depth.promoted_from_d16).unwrap();
+    assert!(fits(twin, Some(&mut uav.Format), true, &[], || false));
+    let device = &host().unwrap().device;
+    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    // SAFETY: two CPU-only slots. Resources and heap remain alive through
+    // validation. These descriptors are never referenced by a command list.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: kind, NumDescriptors: 2, ..Default::default()
+        }).unwrap();
+        let base = heap.GetCPUDescriptorHandleForHeapStart();
+        let second = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: base.ptr + device.GetDescriptorHandleIncrementSize(kind) as usize,
+        };
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: srv, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        device.CreateShaderResourceView(&depth.texture, Some(&view), base);
+        device.CreateUnorderedAccessView(twin, None::<&ID3D12Resource>, Some(&uav), second);
+    }
+    (srv, uav.Format)
 }
 
 /// The bytes of the host's constant buffer view for a title's of `size`:
@@ -3569,7 +3671,7 @@ fn constant_bytes(size: u32) -> u32 {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
-    let (kept, shift, _) = make_inner(view, at)?;
+    let (kept, shift, _) = make_inner(view, at, &mut false)?;
     Some((kept, shift))
 }
 
@@ -3581,20 +3683,11 @@ pub(super) fn make_resolved(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     range: Option<(u64, u64)>,
 ) -> Option<(Kept, u32, Option<super::stage::Resolved>)> {
-    let (kept, shift, found) = make_inner(view, at)?;
+    let (kept, shift, found) = make_inner(view, at, &mut false)?;
     let resolved = match (range, found) {
-        (Some((start, end)), Some((shadow, base, width))) => buffer_range(view).and_then(|(address, len)| {
-            if len == 0 {
-                return None;
-            }
-            if address >= base && address - base < width.max(1) {
-                (base >= start && base.saturating_add(width.max(1)) <= end)
-                    .then(|| (shadow.shared(), address, len))
-            } else {
-                (address >= start && address.saturating_add(len.max(1)) <= end)
-                    .then(|| crate::shadow::found(address, len).map(|s| (s.shared(), address, len)))
-                    .flatten()
-            }
+        (Some(stamp), Some((shadow, base, width))) => buffer_range(view).and_then(|read| {
+            buffer_read::staged(read, (base, width), stamp, shadow, |s| s.span())
+                .map(|(s, address, len)| (s.shared(), address, len))
         }),
         _ => None,
     };
@@ -3604,6 +3697,7 @@ pub(super) fn make_resolved(
 fn make_inner(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    retry: &mut bool,
 ) -> Option<(Kept, u32, Option<(crate::shadow::Found, u64, u64)>)> {
     let host = host()?;
     let device = &host.device;
@@ -3656,7 +3750,7 @@ fn make_inner(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
+                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts(), || copy.promoted_from_d16) {
                     return None;
                 }
                 if let Some(d) = &desc
@@ -3677,14 +3771,14 @@ fn make_inner(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
+                buffer_srv(retry, data as u64, len, srv_desc(desc), at)
             } else {
                 None
             }
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some((copy, twins)) = crate::resource::host_side(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
                         buffer_uav(data as u64, len, uav_desc(desc), at)
@@ -3695,7 +3789,7 @@ fn make_inner(
             // The first such views of depth textures are logged as the
             // title describes them (format, dimension, then mip, slices and
             // plane): they say which planes shaders write, and as what.
-            if crate::resource::depth_and_unordered(resource) {
+            if copy.requested_depth_uav {
                 static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 512 {
                     tracing::debug!(
@@ -3708,22 +3802,18 @@ fn make_inner(
             let mut desc = desc.as_ref().map(uav_desc);
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
-            let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
-                // A view of the depth plane of a texture with a stencil
-                // plane: of that plane's own twin.
-                .or_else(|| {
-                    let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
-                });
+            // Retain both resources through CreateUnorderedAccessView. Do
+            // not resolve the title address again for the twin or its plane.
+            let twin = twins.as_deref().and_then(|pair|
+                retained_twin_view(pair, desc.as_ref(), copy.promoted_from_d16));
             let texture = match twin {
                 Some((twin, view)) => {
                     desc = Some(view);
                     twin
                 }
-                None => texture,
+                None => &copy.texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[], || false) {
                 return None;
             }
             if let Some(d) = &desc
@@ -3765,7 +3855,7 @@ fn make_inner(
                 return make_event(view, at).map(|(kept, _)| (kept, 0, None));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make_inner(&view, at);
+                let made = make_inner(&view, at, retry);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
@@ -3797,7 +3887,7 @@ fn make_inner(
             if *unordered {
                 buffer_uav(address, len, uav_desc(words), at)
             } else {
-                buffer_srv(address, len, srv_desc(words), at)
+                buffer_srv(retry, address, len, srv_desc(words), at)
             }
         }
     }
@@ -3843,7 +3933,7 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    if !fits(texture, Some(&mut desc.Format), false, &[], || hosted.promoted_depth()) || !in_texture(texture, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;

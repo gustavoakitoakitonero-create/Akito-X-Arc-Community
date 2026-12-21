@@ -80,7 +80,7 @@ static STATE: AtomicU8 = AtomicU8::new(OFF);
 /// Cleared when a write fails or the cap is reached: nothing more is stored.
 static WRITING: AtomicBool = AtomicBool::new(true);
 static FULL: AtomicBool = AtomicBool::new(false);
-static PENDING: AtomicU64 = AtomicU64::new(0);
+
 
 // Counts since the last report (the last two are the store's size).
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -132,6 +132,7 @@ struct Store {
     cap: u64,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
+    pending: std::sync::Arc<Mutex<Pending>>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -142,6 +143,7 @@ impl Store {
             data: dir.join("data.bin"),
             cap,
             index: RwLock::new(IndexMap::default()),
+            pending: Default::default(),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         }
@@ -641,13 +643,56 @@ enum Unread {
     Bad,
 }
 
-/// Decoded bytes held for the writer; their room in its queue is given
-/// back when they are dropped.
-pub(crate) struct Kept(Vec<u8>);
+// Adapted from LarpCity #244 (881f5ec76, GPL-3.0-or-later). Keep the
+// reservation separate from the writer queue: clearing it drops entries
+// under its lock, and a failed destination can abandon a copy before put().
+#[derive(Default)]
+struct Pending {
+    keys: std::collections::HashSet<Key, BuildHasherDefault<KeyHasher>>,
+    bytes: u64,
+}
 
-impl Drop for Kept {
+struct Reservation {
+    pending: std::sync::Arc<Mutex<Pending>>,
+    key: Key,
+    size: u64,
+}
+
+impl Reservation {
+    fn acquire(pending: &std::sync::Arc<Mutex<Pending>>, key: Key, size: u64) -> Option<Self> {
+        let mut state = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if state.keys.contains(&key) {
+            DUPLICATES.fetch_add(1, Relaxed);
+            return None;
+        }
+        if size > QUEUE_BYTES - state.bytes {
+            DROPPED.fetch_add(1, Relaxed);
+            return None;
+        }
+        state.keys.insert(key);
+        state.bytes += size;
+        Some(Self { pending: pending.clone(), key, size })
+    }
+}
+
+impl Drop for Reservation {
     fn drop(&mut self) {
-        PENDING.fetch_sub(self.0.len() as u64, Relaxed);
+        let mut state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        state.keys.remove(&self.key);
+        state.bytes -= self.size;
+    }
+}
+
+pub(crate) struct Kept(Vec<u8>, Reservation);
+
+// WorkerRead already caps its own buffer at 256 KiB in this fork.
+pub(super) fn large_reader() -> bool {
+    READER.with(|cell| cell.borrow().scratch.capacity() > 256 << 10)
+}
+
+pub(super) fn trim_idle_reader() {
+    if large_reader() {
+        READER.with(|cell| cell.borrow_mut().scratch = Vec::new());
     }
 }
 
@@ -733,19 +778,21 @@ impl Wanted<'_> {
             OVER_CAP.fetch_add(1, Relaxed);
             return None;
         }
-        let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
-            PENDING.fetch_sub(n, Relaxed);
-            DROPPED.fetch_add(1, Relaxed);
+        let store = STORE.get()?;
+        let reservation = Reservation::acquire(&store.pending, self.key, bytes.len() as u64)?;
+        // The earlier miss can race publication by a writer that has since finished.
+        if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&self.key) {
+            DUPLICATES.fetch_add(1, Relaxed);
             return None;
         }
-        Some(Kept(bytes.to_vec()))
+        Some(Kept(bytes.to_vec(), reservation))
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to
     /// the writer.
     pub(crate) fn put(self, bytes: Kept) {
         let Some(store) = STORE.get() else { return };
+        debug_assert!(bytes.1.key == self.key);
         let entry = Entry {
             key: self.key,
             path: self.file.path.clone(),
@@ -886,12 +933,41 @@ mod tests {
 
     fn make_entry(file: &FileId, offset: u64, payload: Vec<u8>) -> Entry {
         let key = fake_key(file, offset, payload.len() as u32);
-        PENDING.fetch_add(payload.len() as u64, Relaxed);
+        let reservation = Reservation::acquire(&Default::default(), key, payload.len() as u64).unwrap();
         Entry {
             key,
             path: file.path.clone(),
-            bytes: Kept(payload),
+            bytes: Kept(payload, reservation),
         }
+    }
+
+    #[test]
+    fn pending_excludes_duplicates_and_releases_on_abandonment() {
+        let pending = Default::default();
+        let key = Key([1; KEY]);
+        let other = Key([2; KEY]);
+        let held = Reservation::acquire(&pending, key, QUEUE_BYTES - 1).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(Reservation::acquire(&pending, key, 1).is_none()));
+            s.spawn(|| assert!(Reservation::acquire(&pending, other, 2).is_none()));
+        });
+        let last = Reservation::acquire(&pending, other, 1).unwrap();
+        drop((held, last));
+        assert!(Reservation::acquire(&pending, key, QUEUE_BYTES).is_some());
+        let state = pending.lock().unwrap();
+        assert!(state.keys.is_empty());
+        assert_eq!(state.bytes, 0);
+    }
+
+    #[test]
+    fn idle_reader_trims_only_large_scratch() {
+        READER.with(|c| c.borrow_mut().scratch = vec![0; 4096]);
+        trim_idle_reader();
+        READER.with(|c| assert_eq!(c.borrow().scratch.len(), 4096));
+        READER.with(|c| c.borrow_mut().scratch = vec![0; 1 << 20]);
+        assert!(large_reader());
+        trim_idle_reader();
+        READER.with(|c| assert_eq!(c.borrow().scratch.capacity(), 0));
     }
 
     #[test]

@@ -30,7 +30,14 @@ fn arc_warp_removed_fence_sentinel() {
         let _owner = OwnedHandle::from_raw_handle(event.0);
         compute.SetEventOnCompletion(3, event).unwrap();
         assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+        let loss = removal_watch::BufferLoss::default();
+        // Before removal a resource error must not block subsequent allocations.
+        loss.failed(&device, "test", SCRATCH_FIRST, 0x8007000e_u32 as i32);
+        assert!(!loss.stopped());
         device.RemoveDevice();
+        loss.failed(&device, "test", SCRATCH_FIRST, 0x887a0005_u32 as i32);
+        assert!(loss.stopped());
+        println!("isolated WARP confirmed device loss, upload fallback blocked");
         assert!(device.GetDeviceRemovedReason().is_err());
         assert_eq!(WaitForSingleObject(event, 2000), WAIT_OBJECT_0);
         assert_eq!(checked_progress(compute.GetCompletedValue(), 3), FenceProgress::Removed);

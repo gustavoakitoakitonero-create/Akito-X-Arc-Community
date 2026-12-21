@@ -768,3 +768,6 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 4],
     );
 }
+
+#[cfg(test)]
+include!("arc_copy_test.rs");

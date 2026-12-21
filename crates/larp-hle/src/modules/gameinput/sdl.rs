@@ -116,7 +116,14 @@ fn ps_pads_to_hid() -> bool {
         && !std::env::var("LARP_DS_SDL").is_ok_and(|v| v.trim() == "1")
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SdlGuid {
+    data: [u8; 16],
+}
+
 type Gamepad = *mut c_void;
+type Joystick = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
@@ -159,6 +166,18 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    add_gamepad_mapping: c"SDL_AddGamepadMapping" => unsafe extern "C" fn(*const c_char) -> c_int,
+    add_gamepad_mappings_from_file: c"SDL_AddGamepadMappingsFromFile" => unsafe extern "C" fn(*const c_char) -> c_int,
+    get_joysticks: c"SDL_GetJoysticks" => unsafe extern "C" fn(*mut c_int) -> *mut u32,
+    is_gamepad: c"SDL_IsGamepad" => unsafe extern "C" fn(u32) -> bool,
+    get_joystick_guid_for_id: c"SDL_GetJoystickGUIDForID" => unsafe extern "C" fn(u32) -> SdlGuid,
+    guid_to_string: c"SDL_GUIDToString" => unsafe extern "C" fn(SdlGuid, *mut c_char, c_int),
+    get_joystick_name_for_id: c"SDL_GetJoystickNameForID" => unsafe extern "C" fn(u32) -> *const c_char,
+    open_joystick: c"SDL_OpenJoystick" => unsafe extern "C" fn(u32) -> Joystick,
+    close_joystick: c"SDL_CloseJoystick" => unsafe extern "C" fn(Joystick),
+    get_num_joystick_axes: c"SDL_GetNumJoystickAxes" => unsafe extern "C" fn(Joystick) -> c_int,
+    get_num_joystick_buttons: c"SDL_GetNumJoystickButtons" => unsafe extern "C" fn(Joystick) -> c_int,
+    get_num_joystick_hats: c"SDL_GetNumJoystickHats" => unsafe extern "C" fn(Joystick) -> c_int,
 }
 
 impl Api {
@@ -347,6 +366,8 @@ fn sdl() -> Result<(Api, String), String> {
         (api.set_joystick_events_enabled)(false);
         (api.set_gamepad_events_enabled)(false);
     }
+    load_custom_gamepad_mappings(&api, &path);
+    auto_map_generic_joysticks(&api);
     // SAFETY: as above.
     let version = unsafe { (api.get_version)() };
     let what = format!(
@@ -483,6 +504,7 @@ impl Thread<'_> {
 
     /// Closes the pads that went, opens those that came.
     fn plug(&mut self) {
+        auto_map_generic_joysticks(&self.api);
         let Some(listed) = self.api.gamepads() else {
             return;
         };
@@ -618,6 +640,129 @@ impl Thread<'_> {
     }
 }
 
+/// Loads optional `gamecontrollerdb.txt` mappings from `LARP_GAMEPAD_DB`,
+/// beside `SDL3.dll`, or beside the executable.
+fn load_custom_gamepad_mappings(api: &Api, sdl_path: &std::path::Path) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("LARP_GAMEPAD_DB").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Some(dir) = sdl_path.parent() {
+        candidates.push(dir.join("gamecontrollerdb.txt"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let p = dir.join("gamecontrollerdb.txt");
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    for file in candidates {
+        if !file.is_file() {
+            continue;
+        }
+        let Ok(cpath) = std::ffi::CString::new(file.to_string_lossy().as_bytes()) else {
+            continue;
+        };
+        // SAFETY: SDL thread with a valid null-terminated path.
+        let added = unsafe { (api.add_gamepad_mappings_from_file)(cpath.as_ptr()) };
+        if added >= 0 {
+            tracing::info!(added, file = %file.display(), "host pads: loaded custom SDL gamepad mappings");
+        } else {
+            tracing::warn!(file = %file.display(), "host pads: failed to load gamepad mappings: {}", api.error());
+        }
+    }
+}
+
+/// Builds a standard dual-analog USB gamepad SDL3 mapping for generic
+/// DirectInput/HID controllers that SDL3 does not recognize by default
+/// (such as DragonRise / Microntek `VID_0079:PID_0006`, 4 axes / 12 buttons / 1 hat).
+fn generic_usb_gamepad_mapping(
+    guid: &str,
+    name: &str,
+    axes: i32,
+    buttons: i32,
+    hats: i32,
+) -> Option<String> {
+    if guid.is_empty() || axes < 4 || buttons < 10 {
+        return None;
+    }
+    let clean_name = name.replace(',', " ");
+    let mut m = format!(
+        "{guid},{clean_name},a:b2,b:b1,x:b3,y:b0,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,back:b8,start:b9,leftx:a0,lefty:a1,rightx:a2,righty:a3"
+    );
+    if buttons >= 12 {
+        m.push_str(",leftstick:b10,rightstick:b11");
+    }
+    if hats >= 1 {
+        m.push_str(",dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2");
+    }
+    m.push_str(",platform:Windows,");
+    Some(m)
+}
+
+/// Registers fallback SDL3 gamepad mappings for any connected unmapped generic
+/// USB joystick so it automatically appears in `SDL_GetGamepads()` and works in-game.
+fn auto_map_generic_joysticks(api: &Api) {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    thread_local! {
+        static SEEN: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+    }
+    let mut count = 0;
+    // SAFETY: called on the SDL thread.
+    let list = unsafe { (api.get_joysticks)(&mut count) };
+    if list.is_null() {
+        return;
+    }
+    let ids = unsafe { std::slice::from_raw_parts(list, count.max(0) as usize) }.to_vec();
+    unsafe { (api.free)(list.cast()) };
+
+    SEEN.with(|seen_cell| {
+        let mut seen = seen_cell.borrow_mut();
+        seen.retain(|id| ids.contains(id));
+        for id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            // SAFETY: valid joystick instance id from `SDL_GetJoysticks`.
+            if unsafe { (api.is_gamepad)(id) } {
+                continue;
+            }
+            let guid = unsafe { (api.get_joystick_guid_for_id)(id) };
+            let mut buf = [0 as c_char; 64];
+            unsafe { (api.guid_to_string)(guid, buf.as_mut_ptr(), buf.len() as c_int) };
+            let guid_str = unsafe { text(buf.as_ptr()) };
+            let name = unsafe { text((api.get_joystick_name_for_id)(id)) };
+            let joy = unsafe { (api.open_joystick)(id) };
+            if joy.is_null() {
+                continue;
+            }
+            let axes = unsafe { (api.get_num_joystick_axes)(joy) };
+            let buttons = unsafe { (api.get_num_joystick_buttons)(joy) };
+            let hats = unsafe { (api.get_num_joystick_hats)(joy) };
+            unsafe { (api.close_joystick)(joy) };
+
+            if let Some(mapping) = generic_usb_gamepad_mapping(&guid_str, &name, axes, buttons, hats)
+                && let Ok(cmapping) = std::ffi::CString::new(mapping)
+            {
+                let res = unsafe { (api.add_gamepad_mapping)(cmapping.as_ptr()) };
+                if res >= 0 {
+                    tracing::info!(
+                        id,
+                        guid = %guid_str,
+                        axes,
+                        buttons,
+                        hats,
+                        "host pads: auto-mapped generic USB joystick: {name}"
+                    );
+                }
+            }
+        }
+    });
+}
+
 /// The messages of this thread's windows: any window SDL made on it gets
 /// them here, as an app's event loop would give them.
 fn pump() {
@@ -661,5 +806,21 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn generic_usb_gamepad_mapping_covers_microntek_layout() {
+        let m = generic_usb_gamepad_mapping(
+            "0300be79790000000600000000000000",
+            "Microntek USB Joystick",
+            4,
+            12,
+            1,
+        )
+        .expect("4-axis 12-button 1-hat joystick should map");
+        assert!(m.contains("0300be79790000000600000000000000,Microntek USB Joystick,"));
+        assert!(m.contains("leftstick:b10,rightstick:b11"));
+        assert!(m.contains("dpup:h0.1"));
+        assert!(generic_usb_gamepad_mapping("abc", "tiny", 2, 4, 0).is_none());
     }
 }

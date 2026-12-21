@@ -189,10 +189,27 @@ fn arc_reaper_charge_bounds_unknowns() {
     assert!(release_charge(u64::MAX) > MOST_BYTES);
 }
 
+// LarpCity #298 (db915815e). Shared COM references cost no queue
+// space. Release each one before inspecting the next (possible duplicate).
+fn final_owner<T>(resource: T, refs: impl FnOnce(&T) -> u32) -> Option<T> {
+    (refs(&resource) == 1).then_some(resource)
+}
+
+#[test]
+fn arc_reaper_filters_duplicates_before_charging() {
+    use std::sync::Arc;
+    let a = Arc::new(7);
+    let b = Arc::new(11);
+    let items = [a.clone(), b.clone(), a];
+    let kept: Vec<_> = items.into_iter()
+        .filter_map(|x| final_owner(x, |r| Arc::strong_count(r) as u32))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(*kept[0], 7);
+    assert_eq!(Arc::strong_count(&b), 1);
+}
+
 fn last_bytes(resource: &ID3D12Resource) -> u64 {
-    if crate::host::references(resource) != 1 {
-        return 0;
-    }
     // SAFETY: a live resource.
     let desc = unsafe { resource.GetDesc() };
     if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -278,11 +295,13 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
     // discover the backlog is full. Run iterator drops outside BACKLOG.
     let mut items = Vec::new();
     while resources.peek().is_some() {
-        items.extend(resources.by_ref().take(SLICE).map(|resource| Reaped {
-            bytes: release_charge(last_bytes(&resource)),
-            resource,
+        items.extend(resources.by_ref().take(SLICE).filter_map(|resource| {
+            let resource = final_owner(resource, crate::host::references)?;
+            Some(Reaped { bytes: release_charge(last_bytes(&resource)), resource })
         }));
-        admit_slice(&mut items);
+        if !items.is_empty() {
+            admit_slice(&mut items);
+        }
         items.clear();
     }
 }

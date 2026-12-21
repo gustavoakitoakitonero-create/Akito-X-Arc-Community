@@ -33,6 +33,10 @@ export interface Paths {
 
 export interface LaunchOptions {
   console: string
+  consolePro?: boolean
+  gameStep?: 'auto' | 'original' | '100ms' | 'battlemage'
+  graphicsApi: string
+  legacyDx12: boolean
   resolution: string
   skipIntro: boolean
   streamBudget: number | null
@@ -86,6 +90,8 @@ export interface Definition {
 
 export interface Bootstrap {
   playOnce: boolean
+  battlemage: boolean
+  bm2: boolean
   appVersion: string
   config: Config
   configPath: string

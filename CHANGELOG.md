@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0 · Battlemage Edition · 2026-12-21
+
+- Integrated the Battlemage Unified renderer, Intel shader replacements, mesh and resource handling, and SDL input support in the Akito X ARC launcher.
+- Added the Series S reference, Series X and an experimental PS5 Pro graphics preset built on Series X. Each can retain its own image settings.
+- Added B580 descriptor counters, temporary CPU memory reuse and hybrid uploads. The integrated executable handles both pipeline preparation and Play.
+- Removed the private test profile and the external shader and cache paths from public startup. The portable launcher checks the matched executables and shaders.
+- Preserved the previous DX12 implementation and experimental Vulkan support. Vendor runtimes are obtained separately.
+- On a B580, a two-minute KR06B test averaged 23.41 base FPS, with 28 FPS in its best five seconds. Series S users reported clean geometry in the BM2 reference session. See [test details and remaining issues](README.md#tested-configuration).
+
+Earlier entries below describe the upstream history.
+
 ## 0.6.0 - Frame pacing, streaming and cutscene transitions
 
 ### Rendering and memory

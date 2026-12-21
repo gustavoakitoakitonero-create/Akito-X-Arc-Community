@@ -342,6 +342,7 @@ struct State {
     /// A dispatch since the context was initialised: the first resets the
     /// history.
     evaluated: bool,
+    jitter_started: bool,
 }
 
 // SAFETY: the runtime's context is used under `state`'s lock alone.
@@ -475,6 +476,25 @@ pub(crate) struct Dispatch {
     pub reset: bool,
 }
 
+// Startup history policy inspired by Battlemage Unified eee7ea9, GPL-3.0.
+// Only commit the transition after XeSS successfully records the dispatch.
+fn startup_history(armed: bool, evaluated: bool, started: bool, reset: bool, jitter: [f32; 2]) -> (bool, bool) {
+    let begins = jitter.iter().all(|v| v.is_finite()) && jitter != [0.0, 0.0];
+    (reset || !evaluated || (armed && !started), started || (armed && begins))
+}
+
+#[test]
+fn dx11_visual_history_transition() {
+    let zero = [0.0, -0.0];
+    let first = [0.0, 0.125];
+    assert_eq!(startup_history(false, true, false, false, zero), (false, false));
+    assert_eq!(startup_history(true, true, false, false, zero), (true, false));
+    assert_eq!(startup_history(true, true, false, false, [f32::NAN, 0.1]), (true, false));
+    assert_eq!(startup_history(true, true, false, false, first), (true, true));
+    assert_eq!(startup_history(true, true, true, false, zero), (false, true));
+    assert_eq!(startup_history(true, true, true, true, first), (true, true));
+}
+
 /// The jitter as passed: the title's, or flipped (`LARP_XESS_JITTER=negate`).
 fn negate_jitter() -> bool {
     static NEGATE: OnceLock<bool> = OnceLock::new();
@@ -489,7 +509,7 @@ pub(crate) fn dispatch(
     list: &crate::host::HostList,
     state: &mut crate::draw::State,
     d: &Dispatch,
-) -> Result<(), ()> {
+) -> Result<Option<(u64, u64)>, ()> {
     let _zone = larp_tracy::zone!("upscaler: XeSS execute");
     let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
         SKIPPED.fetch_add(1, Relaxed);
@@ -600,6 +620,12 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    static VISUAL: OnceLock<bool> = OnceLock::new();
+    let visual = *VISUAL.get_or_init(|| {
+        std::env::var("LARP_ARC_VISUAL_HISTORY").as_deref() == Ok("1")
+            && !crate::host::on_vkd3d() && crate::host::initialized_arc_b580() == Some(true)
+    });
+    let (reset_history, started) = startup_history(visual, s.evaluated, s.jitter_started, d.reset, jitter);
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
@@ -609,7 +635,7 @@ pub(crate) fn dispatch(
         output: output.as_raw(),
         jitter,
         exposure: 1.0,
-        reset_history: u32::from(d.reset || !s.evaluated),
+        reset_history: u32::from(reset_history),
         input: d.render,
         color_base: [0, 0],
         velocity_base: [0, 0],
@@ -626,6 +652,13 @@ pub(crate) fn dispatch(
     // resources in the states the runtime asks.
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
     if let Some(q) = timestamp { q.end(); }
+    if result >= SUCCESS {
+        if visual && (!s.evaluated || started != s.jitter_started) {
+            tracing::info!(?jitter, reset_history, started, "Arc visual XeSS history");
+        }
+        s.evaluated = true;
+        s.jitter_started = started;
+    }
     drop(s);
     if result < SUCCESS {
         crate::host::xess_failed(result, list.id(), d.render, d.upscale);
@@ -638,7 +671,7 @@ pub(crate) fn dispatch(
         once_failed("executing", result);
         return Err(());
     }
-    runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
+    let camera = observation.as_ref().and_then(|t| crate::arc_bench::rgb::pixels::bridge_camera_key(d, t));
     if crate::arc_bench::rgb::enabled() {
         crate::arc_bench::rgb::capture_pair(list, d, color, output, observation);
     }
@@ -661,7 +694,7 @@ pub(crate) fn dispatch(
     crate::dlss::record_aa("xess", ctx.quality, d.render, d.upscale);
     crate::arc_bench::xess_input(d.render);
     EVALUATED.fetch_add(1, Relaxed);
-    Ok(())
+    Ok(camera)
 }
 
 /// The XeSS part of the upscaler's report line (diagnostics builds).

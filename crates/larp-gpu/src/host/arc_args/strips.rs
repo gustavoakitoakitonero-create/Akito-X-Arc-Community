@@ -22,6 +22,13 @@ fn regions(width: u64, height: u32) -> Option<[(u32, u32); 2]> {
     // Selective visibility QA only. Span the upper flash and the right
     // quarter-row anomaly. These two placements cost the same as before.
     if crate::pipeline::arc_trace::visibility() {
+        if super::mesh_input::stripe_9332()
+            && let Some(areas) = stripe_regions(width, height)
+        {
+            static LOG: OnceLock<()> = OnceLock::new();
+            LOG.get_or_init(|| tracing::info!(width, height, ?areas, "Arc stripe 9332 placement"));
+            return Some(areas);
+        }
         if let Some(areas) = upper_regions(width, height) {
             static LOG: OnceLock<()> = OnceLock::new();
             LOG.get_or_init(|| tracing::info!(width,height,?areas,"Arc upper strip placement"));
@@ -36,6 +43,36 @@ fn regions(width: u64, height: u32) -> Option<[(u32, u32); 2]> {
         _ => None,
     }
 }
+// Nominal texel centers, same 16x64 copies as the upper strips.
+// First band = control. Second band = transient region in PID 9332.
+// No assumption about jitter, reconstruction or a repeated camera.
+fn stripe_regions(width: u64, height: u32) -> Option<[(u32, u32); 2]> {
+    match (width, height) {
+        (1280, 720) => Some([(1070, 291), (1254, 287)]),
+        (1920, 1080) => Some([(1605, 452), (1881, 447)]),
+        _ => None,
+    }
+}
+
+#[test]
+fn arc_stripe_regions_preserve_pitch_and_extent() {
+    assert_eq!(stripe_regions(1280, 719), None);
+    assert_eq!(stripe_regions(960, 540), None);
+    for (w, h, centers) in [
+        (1280, 720, [(1070, 323), (1254, 319)]),
+        (1920, 1080, [(1605, 484), (1881, 479)]),
+    ] {
+        let areas = stripe_regions(w, h).unwrap();
+        for ((x, y), center) in areas.into_iter().zip(centers) {
+            assert_eq!((x, y + HEIGHT as u32 / 2), center);
+            assert!(x >= HALF as u32 && u64::from(x) + HALF as u64 <= w);
+            assert!(y + HEIGHT as u32 <= h);
+        }
+        assert!(areas[0].0 + 2 * HALF as u32 <= areas[1].0);
+    }
+    assert_eq!(BYTES, 65536);
+}
+
 fn upper_regions(width: u64, height: u32) -> Option<[(u32, u32); 2]> {
     match (width, height) {
         (1280,720) | (1920,1080) => Some([
@@ -861,6 +898,13 @@ fn arc_b580_reflection_miss_retention() {
 #[test]
 #[ignore = "isolated Arc B580, Debug Layer"]
 fn arc_b580_strips_direct() {
+    if std::env::var("LARP_ARC_MESH_INPUT").as_deref() == Ok("stripe-9332") {
+        assert!(super::mesh_input::stripe_9332());
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            assert_eq!(regions(w, h), stripe_regions(w, h));
+            println!("stripe-9332 {w}x{h} areas={:?}", regions(w, h));
+        }
+    }
     let start_messages = super::super::TEST_VALIDATION_MESSAGES.load(Ordering::Relaxed);
     use crate::barriers::{
         ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, WHOLE, around, record_textures, state_layout,

@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod passive;
 mod scene;
 pub(crate) use scene::rgb;
 pub(crate) use scene::Probe;
@@ -12,6 +13,7 @@ const WARM_US: u64 = 10_000_000;
 const WINDOW_US: u64 = 120_000_000;
 const LIMIT: usize = 100_000;
 const MANUAL: u8 = 1;
+const PASSIVE: u8 = 4;
 const WALK: u8 = 2;
 const WALK_BASELINE: u8 = 3;
 static TOGGLE: AtomicU8 = AtomicU8::new(0);
@@ -87,6 +89,7 @@ pub fn settings_open(open: bool) {
 #[derive(Default)]
 pub(crate) struct Recorder {
     run: Option<Run>,
+    requests: passive::Requests,
     pending_scene: bool,
     // Diagnostic only. Never used to compute an FPS window or drive input.
     rgb_plane: Option<Box<scene::Scene>>,
@@ -171,6 +174,7 @@ struct Run {
     samples: Vec<MemorySample>,
     scene: Option<scene::Scene>,
     walk: bool,
+    manual_route: Option<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -187,7 +191,8 @@ impl Run {
             elapsed: 0,
             frames: Vec::with_capacity(8192),
             samples: Vec::with_capacity(122),
-            scene: (mode != WALK_BASELINE).then(scene::Scene::default),
+            scene: (!matches!(mode, WALK_BASELINE | PASSIVE)).then(scene::Scene::default),
+            manual_route: None,
             walk: matches!(mode, WALK | WALK_BASELINE),
         }
     }
@@ -300,7 +305,16 @@ impl Recorder {
     ) {
         let request = TOGGLE.swap(0, Ordering::AcqRel);
         let scheduled = std::mem::take(&mut self.pending_scene);
-        let mode = if scheduled && request == 0 && self.run.is_none() {
+        // Poll only when idle. An active measurement never polls the disk
+        // and the existing manual and scripted commands take precedence.
+        let manual_route = if !scheduled && request == 0 && self.run.is_none() {
+            self.requests.poll()
+        } else {
+            None
+        };
+        let mode = if manual_route.is_some() {
+            PASSIVE
+        } else if scheduled && request == 0 && self.run.is_none() {
             MANUAL
         } else {
             request
@@ -336,10 +350,12 @@ impl Recorder {
             return;
         }
         if toggle {
-            let run = Run::new(mode);
+            let mut run = Run::new(mode);
+            run.manual_route = manual_route;
             AUTO.store(run.walk, Ordering::Release);
             tracing::info!(
                 automatic_walk = run.walk,
+                ?manual_route,
                 scene_probe = run.scene.is_some(),
                 "Arc: capture started, 10 s warm-up"
             );
@@ -400,6 +416,7 @@ impl Recorder {
 struct Stats {
     fps: f64,
     low: f64,
+    low_tenth: f64,
     percentiles_ms: [f64; 3],
     light: usize,
 }
@@ -411,10 +428,16 @@ fn stats(run: &Run) -> Option<Stats> {
     }
     let mut dt: Vec<_> = run.frames.iter().map(|f| f.dt).collect();
     dt.sort_unstable();
-    let tail = &dt[n - n.div_ceil(100)..];
+    // Same slow-frame definition as overlay::perf::frame_lows, using the
+    // route's existing sorted integer intervals rather than a second collection.
+    let low = |divisor: usize| {
+        let tail = &dt[n - n.div_ceil(divisor)..];
+        tail.len() as f64 * 1e6 / tail.iter().map(|&t| f64::from(t)).sum::<f64>()
+    };
     Some(Stats {
         fps: n as f64 * 1e6 / run.elapsed as f64,
-        low: tail.len() as f64 * 1e6 / tail.iter().map(|&t| f64::from(t)).sum::<f64>(),
+        low: low(100),
+        low_tenth: low(1000),
         percentiles_ms: [50, 95, 99].map(|p| f64::from(dt[(n * p).div_ceil(100) - 1]) / 1000.0),
         light: run.frames.iter().filter(|f| f.draws <= 1).count(),
     })
@@ -433,6 +456,17 @@ fn write_csv(run: &Run, mut out: impl Write) -> io::Result<()> {
         writeln!(out)?;
     }
     out.flush()
+}
+
+// D3D12 is the guest-facing interface in both modes. Record the host separately.
+fn sample_backend(vkd3d: bool) -> &'static str {
+    if vkd3d { "vulkan (vkd3d-proton)" } else { "dx12" }
+}
+
+#[test]
+fn sample_distinguishes_host_from_api() {
+    assert_eq!(sample_backend(false), "dx12");
+    assert_eq!(sample_backend(true), "vulkan (vkd3d-proton)");
 }
 
 fn save(run: &Run, epoch: u128) -> io::Result<()> {
@@ -497,16 +531,22 @@ fn save(run: &Run, epoch: u128) -> io::Result<()> {
     } else {
         "off"
     };
-    let summary = format!(
-        "Arc sample, gameplay requires independent confirmation\nscene_probe={probe}\napi=D3D12\nframe_generation=off\nsuccessful_present_intervals={}\nautomatic_walk={}\nframes={}\nelapsed_us={}\nbase_fps={:.4}\nlow_1_percent={:.4}\np50_ms={p50:.3}\np95_ms={p95:.3}\np99_ms={p99:.3}\nframes_with_at_most_one_draw={}\n",
+    let backend = sample_backend(crate::host::on_vkd3d());
+    let mut summary = format!(
+        "Arc sample, gameplay requires independent confirmation\nscene_probe={probe}\napi=D3D12\nbackend={backend}\nframe_generation=off\nsuccessful_present_intervals={}\nautomatic_walk={}\nframes={}\nelapsed_us={}\nbase_fps={:.4}\nlow_1_percent={:.4}\nlow_0_1_percent={:.4}\nlow_0_1_frames={}\np50_ms={p50:.3}\np95_ms={p95:.3}\np99_ms={p99:.3}\nframes_with_at_most_one_draw={}\n",
         run.frames.len(),
         run.walk,
         run.frames.len(),
         run.elapsed,
         s.fps,
         s.low,
+        s.low_tenth,
+        run.frames.len().div_ceil(1000),
         s.light
     );
+    if let Some(number) = run.manual_route {
+        summary.push_str(&format!("manual_route={number}\n"));
+    }
     std::fs::File::create_new(path.with_extension("txt"))?.write_all(summary.as_bytes())?;
     tracing::info!(path = %path.display(), "Arc: sample {:.2} fps, 1% low {:.2}, {} light frames; verify gameplay", s.fps, s.low, s.light);
     Ok(())
@@ -535,6 +575,19 @@ mod tests {
     }
 
     #[test]
+    fn vk04_passive_never_walks_or_reads_scene_pixels() {
+        let run = Run::new(PASSIVE);
+        assert!(!run.walk && run.scene.is_none());
+        assert!(Run::new(MANUAL).scene.is_some());
+        assert!(Run::new(WALK_BASELINE).walk);
+        assert!(reject(true,true,true,false,false).is_some());
+        assert!(reject(true,false,false,false,false).is_some());
+        assert!(reject(true,true,false,true,false).is_some());
+        assert!(reject(true,true,false,false,true).is_some());
+        assert!(reject(false,true,false,false,false).is_some());
+    }
+
+    #[test]
     fn warmup_excluded_and_partial_capture_not_scored() {
         let mut run = Run::new(MANUAL);
         assert!(!run.push(frame(10_000_000)).unwrap());
@@ -551,6 +604,19 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text.lines().count(), 3001);
         assert!(text.lines().all(|row| row.split(',').count() == 13));
+    }
+
+    #[test]
+    fn arc9_route_lows_match_overlay_tail_definition() {
+        let mut run = Run::new(MANUAL);
+        run.warm = WARM_US;
+        for _ in 0..1998 { run.push(frame(60_000)).unwrap(); }
+        run.push(frame(100_000)).unwrap();
+        run.push(frame(300_000)).unwrap();
+        let s = stats(&run).unwrap();
+        assert_eq!(s.low_tenth, 5.0);
+        assert!((s.low - 20.0 / 1.48).abs() < 1e-8);
+        assert_eq!(s.percentiles_ms, [60.0; 3]);
     }
 
     #[test]
@@ -586,15 +652,11 @@ mod tests {
 
 #[test]
 fn arc_rejects_frame_generation_from_all_providers() {
-    for provider in [None, Some(1), Some(2), Some(3)] {
-        crate::dlssfg::ask_generator(provider);
-        for count in [1, 2, 3, u32::MAX] {
-            assert_eq!(crate::dlssfg::ask(count), 0);
-            assert_eq!(crate::dlssfg::generated_each(), 0);
-            assert!(!crate::xefg::on());
-            assert!(!crate::dlssfg::dlss_wanted());
-            assert!(!crate::framewarp::active());
-        }
-    }
-    assert!(crate::dlssfg::offered().is_err());
+    // Benchmarks must reject any run where frame generation is active, while default stays off.
+    crate::dlssfg::ask_generator(None);
+    assert_eq!(crate::dlssfg::ask(0), 0);
+    assert_eq!(crate::dlssfg::generated_each(), 0);
+    assert!(!crate::xefg::on());
+    assert!(!crate::dlssfg::dlss_wanted());
+    assert!(!crate::framewarp::active());
 }

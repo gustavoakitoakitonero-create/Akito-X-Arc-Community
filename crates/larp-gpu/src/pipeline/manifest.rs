@@ -52,7 +52,30 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 66] = [
+const RUNTIME_ONLY: &[&str] = &[
+    "LARP_ARC_SHADOW_MESH",
+    "LARP_ARC_REPROJECTION",
+    "LARP_ARC_MESH_INPUT",
+    "LARP_ARC_BRIDGE_ROWS",
+    "LARP_ARC_BRIDGE_ARGS",
+    "LARP_ARC_BRIDGE_RESOLVE",
+    "LARP_ARC_MESH_POINTS",
+    "LARP_ARC_POINTS",
+    "LARP_ARC_STRIPE_POOL",
+    "LARP_ARC_ROW_LIGHT",
+    "LARP_ARC_RGB_STAGES",
+    "LARP_ARC_RGB_BEFORE",
+    "LARP_ARC_SCENE_AT",
+    "LARP_ARC_SURFACE",
+    "LARP_CAPTURE_FULLRES",
+    "LARP_ARC_VK_REBIND",
+    "LARP_ARC_VK_EARLY_MESH",
+    "LARP_ARC_BENCH_DIR",
+    "LARP_ARC_VK_WAKE",
+    "LARP_ARC_SUBMIT_TIMES",
+    "LARP_ARC_OBSERVE_PSO",
+    "LARP_ARC_VK_WORKERS",
+    "LARP_ARC_WINDOW_VISIBILITY",
     "LARP_DATA_DIR",
     "LARP_CAPTURE",
     "LARP_CAPTURE_FRAMES",
@@ -678,6 +701,27 @@ mod tests {
                 ("LARP_DATA_DIR".into(), v.into()),
                 ("LARP_CAPTURE".into(), v.into()),
                 ("LARP_ARC_PRELOAD_KEYS".into(), v.into()),
+                ("LARP_ARC_OBSERVE_PSO".into(), v.into()),
+                ("LARP_ARC_SHADOW_MESH".into(), v.into()),
+                ("LARP_ARC_REPROJECTION".into(), v.into()),
+                ("LARP_ARC_MESH_INPUT".into(), v.into()),
+                ("LARP_ARC_BRIDGE_ROWS".into(), v.into()),
+                ("LARP_ARC_BRIDGE_ARGS".into(), v.into()),
+                ("LARP_ARC_BRIDGE_RESOLVE".into(), v.into()),
+                ("LARP_ARC_MESH_POINTS".into(), v.into()),
+                ("LARP_ARC_POINTS".into(), v.into()),
+                ("LARP_ARC_STRIPE_POOL".into(), v.into()),
+                ("LARP_ARC_ROW_LIGHT".into(), v.into()),
+                ("LARP_ARC_RGB_STAGES".into(), v.into()),
+                ("LARP_ARC_RGB_BEFORE".into(), v.into()),
+                ("LARP_ARC_SCENE_AT".into(), v.into()),
+                ("LARP_ARC_SURFACE".into(), v.into()),
+                ("LARP_CAPTURE_FULLRES".into(), v.into()),
+                ("LARP_ARC_VK_REBIND".into(), v.into()),
+                ("LARP_ARC_VK_EARLY_MESH".into(), "pair-v1".into()),
+                ("LARP_ARC_BENCH_DIR".into(), v.into()),
+                ("LARP_ARC_VK_WAKE".into(), v.into()),
+                ("LARP_ARC_SUBMIT_TIMES".into(), v.into()),
                 ("LARP_ARC_UPLOAD_REFILL".into(), v.into()),
                 ("LARP_ARC_UPLOAD_PLAN".into(), v.into()),
                 ("LARP_ARC_TEXTURE_DRAIN".into(), v.into()),
@@ -719,7 +763,9 @@ mod tests {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
         }
-        for knob in RUNTIME_ONLY {
+        let mut seen = std::collections::HashSet::new();
+        for &knob in RUNTIME_ONLY {
+            assert!(seen.insert(knob), "duplicate runtime option {knob}");
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
     }
@@ -834,4 +880,14 @@ mod tests {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
     }
+}
+
+
+#[test]
+fn arc9_window_barrier_does_not_change_blob_identity() {
+    assert!(!affects_blobs(OsStr::new("LARP_ARC_WINDOW_VISIBILITY")));
+    assert!(!affects_blobs(OsStr::new("LARP_ARC_OBSERVE_PSO")));
+    assert!(affects_blobs(OsStr::new("LARP_ARC_RAY_TRANSLATE")));
+    assert!(affects_blobs(OsStr::new("LARP_ARC_D16_TEST")));
+    assert!(affects_blobs(OsStr::new("LARP_SHADER_REPLACE")));
 }
