@@ -4187,12 +4187,115 @@ impl OwnedSend {
 struct Sends {
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
+    generation: usize,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
+    generation: 0,
 });
+
+struct Bm4Writers {
+    writing: [std::sync::atomic::AtomicUsize; 2],
+    blocked: std::sync::atomic::AtomicUsize,
+    stats: [AtomicU64; 3],
+}
+
+static BM4_OWNED_WRITERS: Bm4Writers = Bm4Writers::new();
+
+struct Bm4Writing<'a> {
+    writers: &'a Bm4Writers,
+    writing: &'a std::sync::atomic::AtomicUsize,
+}
+
+impl Drop for Bm4Writing<'_> {
+    fn drop(&mut self) {
+        self.writers.leave(self.writing, crate::fence::wake_address);
+    }
+}
+
+impl Bm4Writers {
+    const fn new() -> Self {
+        Self {
+            writing: [const { std::sync::atomic::AtomicUsize::new(0) }; 2],
+            blocked: std::sync::atomic::AtomicUsize::new(0),
+            stats: [const { AtomicU64::new(0) }; 3],
+        }
+    }
+
+    fn enter(&self, generation: usize) -> Bm4Writing<'_> {
+        let writing = &self.writing[generation & 1];
+        writing.fetch_add(1, Ordering::SeqCst);
+        self.stats[0].fetch_add(1, Ordering::Relaxed);
+        Bm4Writing { writers: self, writing }
+    }
+
+    fn leave(&self, writing: &std::sync::atomic::AtomicUsize, wake: impl FnOnce(*const std::ffi::c_void)) {
+        if writing.fetch_sub(1, Ordering::SeqCst) == 1 && self.blocked.load(Ordering::SeqCst) != 0 {
+            wake(writing.as_ptr().cast());
+        }
+    }
+
+    fn wait(&self, generation: usize) {
+        let writing = &self.writing[generation & 1];
+        let mut spins = 0u32;
+        let mut since = None;
+        while writing.load(Ordering::SeqCst) != 0 {
+            spins += 1;
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else if spins < 320 {
+                since.get_or_insert_with(std::time::Instant::now);
+                std::thread::yield_now();
+            } else {
+                self.blocked.fetch_add(1, Ordering::SeqCst);
+                loop {
+                    let count = writing.load(Ordering::SeqCst);
+                    if count == 0 {
+                        break;
+                    }
+                    unsafe {
+                        crate::fence::wait_on_address(
+                            writing.as_ptr().cast(),
+                            std::ptr::from_ref(&count).cast(),
+                            std::mem::size_of::<usize>(),
+                            1,
+                        );
+                    }
+                }
+                self.blocked.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        if let Some(since) = since {
+            self.stats[1].fetch_add(1, Ordering::Relaxed);
+            self.stats[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+fn bm4_unlock_offlock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("AKITO_BM4_UNLOCK_OFFLOCK").as_deref() == Ok("1");
+        if on {
+            tracing::info!("BM4 unlock copy off-lock active (AKITO_BM4_UNLOCK_OFFLOCK=1, VODKA c54de2c3)");
+        }
+        on
+    })
+}
+
+pub(crate) fn bm4_offlock_report(frames: f64) {
+    if !bm4_unlock_offlock() || frames <= 0.0 {
+        return;
+    }
+    let [copies, waits, us] = BM4_OWNED_WRITERS.stats.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if copies > 0 || waits > 0 {
+        tracing::info!(
+            "BM4 offlock frames={frames:.0} copies={copies} waits={waits} waited_us={us}"
+        );
+    }
+}
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
@@ -4319,6 +4422,47 @@ fn owned_upload_held(
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    if bm4_unlock_offlock()
+        && matches!(why, Upload::Written)
+        && shadow.readback.is_none()
+        && shadow.object_direct.is_none()
+    {
+        sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+        objdirect::queued(shadow);
+        OWNED_WAITING.store(true, Ordering::Release);
+        let writing = BM4_OWNED_WRITERS.enter(sends.generation);
+        drop(sends);
+        match &shadow.uploaded {
+            Some(object) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    let mut beside = vec![0u8; len as usize];
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, &beside);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
+                }
+            }
+            None => {
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+                let i = why as usize * 2;
+                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
+            }
+        }
+        drop(writing);
+        return;
+    }
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4382,13 +4526,19 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
-    for send in &sends {
-        s.staging.taken(send.arena, number);
-        objdirect::taken(&send.copy, number);
-    }
+    let (sends, generation) = {
+        let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        OWNED_WAITING.store(false, Ordering::Release);
+        let generation = s.generation;
+        s.generation = generation.wrapping_add(1);
+        let sends = std::mem::take(&mut s.sends);
+        for send in &sends {
+            s.staging.taken(send.arena, number);
+            objdirect::taken(&send.copy, number);
+        }
+        (sends, generation)
+    };
+    BM4_OWNED_WRITERS.wait(generation);
     sends
 }
 
@@ -6146,5 +6296,33 @@ mod shadow_radix_tests {
     fn mirror_has(start: u64, resource: usize) -> bool {
         let _map = buffers();
         RADIX_MIRROR.lock().unwrap_or_else(|e| e.into_inner()).handles.contains_key(&(start, resource))
+    }
+}
+
+#[cfg(test)]
+mod bm4_offlock_writers_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn bm4_writers_wait_blocks_until_generation_finishes_without_blocking_next_parity() {
+        let writers = Arc::new(Bm4Writers::new());
+        let g0_done = Arc::new(AtomicBool::new(false));
+        let w0 = writers.enter(0);
+        let w1 = writers.enter(1);
+        let writers_t = writers.clone();
+        let flag = g0_done.clone();
+        let waiter = std::thread::spawn(move || {
+            writers_t.wait(0);
+            assert!(flag.load(Ordering::Acquire), "wait returned before gen 0 finished");
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        g0_done.store(true, Ordering::Release);
+        drop(w0);
+        waiter.join().unwrap();
+        // Generation 1 writer was still active and did not deadlock generation 0 wait.
+        drop(w1);
+        writers.wait(1);
     }
 }

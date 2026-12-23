@@ -96,7 +96,7 @@ enum PixOp {
 }
 
 /// One thing a waiting queue holds back.
-enum Held {
+enum Held<T = crate::list::Detached> {
     /// The queue waits for the fence to reach the value.
     Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
@@ -106,7 +106,7 @@ enum Held {
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+    Run(Vec<T>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
     Signal(crate::fence::FenceRef, u64),
     /// A PIX marker/event operation ordered behind held waits/submissions.
@@ -380,6 +380,111 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
+static BM4_COALESCE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn coalesce_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = std::env::var("LARP_QUEUE_COALESCE").as_deref() == Ok("1");
+        if on {
+            tracing::info!("BM4 queue coalesce active (LARP_QUEUE_COALESCE=1, VODKA 6319af14)");
+        }
+        on
+    })
+}
+
+pub(crate) fn bm4_coalesce_report(frames: f64) {
+    if !coalesce_enabled() || frames <= 0.0 {
+        return;
+    }
+    let [calls, merged_runs, merged_lists] = BM4_COALESCE_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "BM4 queue coalesce frames={frames:.0} calls={calls} merged_runs={merged_runs} merged_lists={merged_lists}"
+    );
+}
+
+// Fence waits, signals, and PIX markers are hard boundaries, even at forced presents.
+// Only consume memory waits already satisfied on the CPU. Leave any wait requiring
+// an in-flight write or a settle to the regular drain, so probing cannot change
+// fence dependencies or double-count a late wait.
+fn parse_coalesce_max(raw: Option<&str>, is_b580: bool) -> usize {
+    if !is_b580 {
+        return 32;
+    }
+    match raw.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(v) if (32..=256).contains(&v) => v,
+        _ => 32,
+    }
+}
+
+fn coalesce_max_lists() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let is_b580 = crate::host::is_intel() && crate::host::host_device_id() == 0xe20b;
+        let raw = std::env::var("AKITO_BM4_COALESCE_MAX").ok();
+        let val = parse_coalesce_max(raw.as_deref(), is_b580);
+        if val != 32 {
+            tracing::info!(default = 32, active = val, "BM4 queue coalesce max lists override active on B580");
+        }
+        val
+    })
+}
+
+fn coalesce_runs<T>(
+    held: &mut Vec<Held<T>>,
+    lists: &mut Vec<T>,
+    order: &mut Vec<usize>,
+    after: [u64; 2],
+    queue: usize,
+    completed: impl FnOnce(usize) -> u64,
+    met: impl FnMut(&crate::list::ValueWait) -> bool,
+) -> (usize, usize) {
+    coalesce_runs_with_max(held, lists, order, after, queue, coalesce_max_lists(), completed, met)
+}
+
+fn coalesce_runs_with_max<T>(
+    held: &mut Vec<Held<T>>,
+    lists: &mut Vec<T>,
+    order: &mut Vec<usize>,
+    after: [u64; 2],
+    queue: usize,
+    max_lists: usize,
+    completed: impl FnOnce(usize) -> u64,
+    mut met: impl FnMut(&crate::list::ValueWait) -> bool,
+) -> (usize, usize) {
+    #[allow(non_snake_case)]
+    let MAX_LISTS: usize = max_lists;
+    if !matches!(held.first(), Some(Held::Run(..) | Held::Value(_))) {
+        return (0, 0);
+    }
+    let other = crate::queues::other(queue);
+    let done = completed(other);
+    if done == u64::MAX {
+        return (0, 0);
+    }
+    let (mut merged_runs, mut merged_lists) = (0usize, 0usize);
+    loop {
+        let waits = held.iter().take_while(|item| matches!(item, Held::Value(_))).count();
+        let Some(Held::Run(next, indices, required)) = held.get(waits) else { break };
+        if required[other] > after[other].max(done)
+            || indices.is_empty()
+            || order.len() + indices.len() > MAX_LISTS
+            || lists.len() + next.len() > MAX_LISTS
+            || !held[..waits].iter().all(|item| matches!(item, Held::Value(wait) if met(wait)))
+        {
+            break;
+        }
+        held.drain(..waits);
+        let Held::Run(next, indices, _) = held.remove(0) else { unreachable!() };
+        let base = lists.len();
+        merged_runs += 1;
+        merged_lists += indices.len();
+        lists.extend(next);
+        order.extend(indices.into_iter().map(|i| base + i));
+    }
+    (merged_runs, merged_lists)
+}
+
 fn drain_held(all: bool, evicted: &mut crate::host::RecycledBindBuffers) {
     drain_held_with(all, evicted, emit_pix_op);
 }
@@ -477,7 +582,25 @@ fn drain_held_with(
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after, evicted);
+                            let to = crate::queues::for_kind(kind);
+                            let (mut lists, mut order) = (lists, order);
+                            if coalesce_enabled() {
+                                BM4_COALESCE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                                let (mr, ml) = coalesce_runs(
+                                    &mut held,
+                                    &mut lists,
+                                    &mut order,
+                                    after,
+                                    to,
+                                    |other| host.completed_fence(other),
+                                    crate::list::ValueWait::met,
+                                );
+                                if mr > 0 {
+                                    BM4_COALESCE_STATS[1].fetch_add(mr as u64, Ordering::Relaxed);
+                                    BM4_COALESCE_STATS[2].fetch_add(ml as u64, Ordering::Relaxed);
+                                }
+                            }
+                            host.execute_late(lists, order, to, after, evicted);
                         } else {
                             let _ = after;
                             let ran = {
@@ -1932,6 +2055,143 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn bm4_coalesce_preserves_run_order_and_every_fence_boundary() {
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 7, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+            S_OK
+        );
+        let retain = || crate::fence::FenceRef::retain(fence);
+        let run = |id| Held::Run(vec![id], vec![0], [0; 2]);
+        let mut held = vec![
+            Held::Run(vec![1, 2], vec![1, 0, 1], [0; 2]),
+            run(3),
+            Held::Wait(retain(), 7),
+            run(4),
+            Held::Signal(retain(), 9),
+            run(5),
+            Held::Value(crate::list::ValueWait::always_met()),
+            run(6),
+            Held::Pix(PixOp::SetMarker("m".into())),
+            run(7),
+            Held::Wait(retain(), 12),
+            run(8),
+        ];
+        let mut events = Vec::new();
+        let mut checks = 0;
+        while !held.is_empty() {
+            match held.remove(0) {
+                Held::Run(mut lists, mut order, after) => {
+                    coalesce_runs(&mut held, &mut lists, &mut order, after, 0, |_| 0, |wait| {
+                        checks += 1;
+                        wait.met()
+                    });
+                    events.push(("run", order.iter().map(|&i| lists[i]).collect::<Vec<u64>>()));
+                }
+                Held::Wait(f, v) => {
+                    assert_eq!(f.as_this(), fence);
+                    events.push(("wait", vec![v]));
+                }
+                Held::Signal(f, v) => {
+                    assert_eq!(f.as_this(), fence);
+                    events.push(("signal", vec![v]));
+                }
+                Held::Pix(_) => events.push(("pix", vec![])),
+                Held::Value(_) => events.push(("value", vec![])),
+            }
+        }
+        assert_eq!(
+            events,
+            [
+                ("run", vec![2, 1, 2, 3]),
+                ("wait", vec![7]),
+                ("run", vec![4]),
+                ("signal", vec![9]),
+                ("run", vec![5, 6]),
+                ("pix", vec![]),
+                ("run", vec![7]),
+                ("wait", vec![12]),
+                ("run", vec![8]),
+            ]
+        );
+        assert_eq!(checks, 1);
+        let mut blocked = vec![
+            Held::Value(crate::list::ValueWait::always_met()),
+            run(6),
+            Held::Signal(retain(), 11),
+            run(7),
+        ];
+        let (mut lists, mut order) = (vec![5], vec![0]);
+        coalesce_runs(&mut blocked, &mut lists, &mut order, [0; 2], 0, |_| 0, |_| false);
+        assert_eq!((lists, order), (vec![5], vec![0]));
+        assert_eq!(blocked.len(), 4);
+        drop(blocked);
+        // SAFETY: original reference is live; IUnknown slot 2 is Release.
+        let release: extern "system" fn(This) -> u32 =
+            unsafe { std::mem::transmute(*(*fence).table().add(2)) };
+        assert_eq!(release(fence), 0);
+    }
+
+    #[test]
+    fn bm4_coalesce_bounds_batches_and_rejects_new_dependencies_and_device_loss() {
+        for queue in 0..2 {
+            let other = crate::queues::other(queue);
+            for (done, prior, merge) in [(4, 0, false), (5, 0, true), (0, 5, true), (u64::MAX, 5, false)] {
+                let mut after = [0; 2];
+                after[other] = prior;
+                let mut required = [99; 2];
+                required[other] = 5;
+                let mut held = vec![Held::Run(vec![1], vec![0], required)];
+                let (mut lists, mut order) = (vec![0], vec![0]);
+                coalesce_runs(
+                    &mut held,
+                    &mut lists,
+                    &mut order,
+                    after,
+                    queue,
+                    |q| {
+                        assert_eq!(q, other);
+                        done
+                    },
+                    |_| unreachable!(),
+                );
+                assert_eq!(held.is_empty(), merge);
+                assert_eq!(lists.len(), 1 + usize::from(merge));
+            }
+        }
+        let mut held: Vec<_> = (0..65).map(|i| Held::Run(vec![i], vec![0], [0; 2])).collect();
+        for expected in [0..32, 32..64, 64..65] {
+            let Held::Run(mut lists, mut order, after) = held.remove(0) else { panic!() };
+            coalesce_runs(&mut held, &mut lists, &mut order, after, 0, |_| 0, |_| unreachable!());
+            assert_eq!(lists, expected.collect::<Vec<_>>());
+            assert_eq!(order, (0..lists.len()).collect::<Vec<_>>());
+        }
+        assert!(held.is_empty());
+        let mut repeats = vec![Held::Run(vec![1], vec![0; 32], [0; 2])];
+        coalesce_runs(&mut repeats, &mut vec![0], &mut vec![0], [0; 2], 0, |_| 0, |_| unreachable!());
+        assert_eq!(repeats.len(), 1);
+    }
+
+    #[test]
+    fn bm4_coalesce_max_parse_and_b580_batch_merge() {
+        assert_eq!(parse_coalesce_max(None, true), 32);
+        assert_eq!(parse_coalesce_max(Some("256"), false), 32);
+        assert_eq!(parse_coalesce_max(Some("128"), true), 128);
+        assert_eq!(parse_coalesce_max(Some("256"), true), 256);
+        assert_eq!(parse_coalesce_max(Some("16"), true), 32);
+        assert_eq!(parse_coalesce_max(Some("512"), true), 32);
+        let mut held = vec![
+            Held::Run((0..80usize).collect(), (0..80).collect(), [0; 2]),
+            Held::Run((80..150usize).collect(), (0..70).collect(), [0; 2]),
+        ];
+        let Held::Run(mut lists, mut order, after) = held.remove(0) else { panic!() };
+        let (mr32, _) = coalesce_runs_with_max(&mut held, &mut lists, &mut order, after, 0, 32, |_| 0, |_| unreachable!());
+        assert_eq!(mr32, 0);
+        let (mr256, ml256) = coalesce_runs_with_max(&mut held, &mut lists, &mut order, after, 0, 256, |_| 0, |_| unreachable!());
+        assert_eq!((mr256, ml256, lists.len(), held.len()), (1, 70, 150, 0));
     }
 
     /// Suspend returns only once what was sent to the card has landed: with

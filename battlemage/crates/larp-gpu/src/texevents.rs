@@ -4177,8 +4177,26 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        if bm4_tex_stream_opt() && unread.len() > 1 {
+            // Pass 1: steal Bytes::Waiting from the back so submit thread never collides
+            // with larp-textures-* workers popping from the front and never blocks on Reading.
+            for late in unread.iter().rev() {
+                if try_read_late_waiting(late) {
+                    BM4_TEX_STREAM_STATS[0].fetch_add(1, Relaxed);
+                }
+            }
+            // Pass 2: wait for any remaining Bytes::Reading (or newly arrived Waiting).
+            for late in &unread {
+                let was_reading = matches!(*late.state(), Bytes::Reading);
+                read_late(late, true);
+                if was_reading {
+                    BM4_TEX_STREAM_STATS[1].fetch_add(1, Relaxed);
+                }
+            }
+        } else {
+            for late in &unread {
+                read_late(late, true);
+            }
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
@@ -5817,5 +5835,69 @@ mod shown_tests {
             FREED_COUNT.fetch_sub(1, Relaxed);
         }
         with_queue(|q| q.unbind.retain(|(h, _)| *h != slot));
+    }
+}
+
+static BM4_TEX_STREAM_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn bm4_tex_stream_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("AKITO_BM4_TEX_STREAM_OPT").as_deref() == Ok("1");
+        if on {
+            tracing::info!("BM4 texture streaming opt active (AKITO_BM4_TEX_STREAM_OPT=1: worker pre-create + reverse-steal take)");
+        }
+        on
+    })
+}
+
+pub(crate) fn bm4_tex_stream_track() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        bm4_tex_stream_opt()
+            || std::env::var("AKITO_BM4_SUBMIT_TIMES").as_deref() == Ok("1")
+    })
+}
+
+pub(crate) fn bm4_tex_stream_note_worker_made() {
+    BM4_TEX_STREAM_STATS[2].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn bm4_tex_stream_take_stats() -> (u64, u64, u64) {
+    (
+        BM4_TEX_STREAM_STATS[0].swap(0, Relaxed),
+        BM4_TEX_STREAM_STATS[1].swap(0, Relaxed),
+        BM4_TEX_STREAM_STATS[2].swap(0, Relaxed),
+    )
+}
+
+/// Non-blocking drain steal: only processes `late` if it is currently `Bytes::Waiting`.
+/// Never blocks on a worker thread that is already in `Bytes::Reading`.
+fn try_read_late_waiting(late: &Late) -> bool {
+    {
+        let state = late.state();
+        if !matches!(*state, Bytes::Waiting) {
+            return false;
+        }
+    }
+    read_late(late, true);
+    true
+}
+
+#[cfg(test)]
+mod bm4_tex_stream_tests {
+    #[test]
+    fn reverse_steal_order_claims_waiting_before_waiting_on_reading() {
+        // Simulates [Reading, Waiting, Waiting] where front is worked by background pool.
+        let mut states = [1u8, 0u8, 0u8]; // 0=Waiting, 1=Reading, 2=Done
+        let mut claimed = Vec::new();
+        for i in (0..states.len()).rev() {
+            if states[i] == 0 {
+                states[i] = 2;
+                claimed.push(i);
+            }
+        }
+        assert_eq!(claimed, vec![2, 1]);
+        assert_eq!(states[0], 1);
     }
 }

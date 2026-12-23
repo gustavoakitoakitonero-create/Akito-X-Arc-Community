@@ -332,11 +332,11 @@ fn execute_locked(
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
     let policy = super::bm4_lab::planner();
-    let Some(minimum) = super::bm4_lab::choose(policy, queue, submitted[queue], || {
+    let Some(minimum) = bm4_sendprep_override(super::bm4_lab::choose(policy, queue, submitted[queue], || {
         // SAFETY: the same live host fence signalled under this submission lock.
         // Queried for scheduling only, never used as a reclamation watermark.
         unsafe { host.fences[queue].GetCompletedValue() }
-    }) else {
+    })) else {
         super::bm4_lab::decision(0);
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
@@ -473,5 +473,56 @@ mod tests {
         cross[1].reads.push((0xBBB, 0x30000, 0x31000, K_REFRESH));
         cross[1].reads.push((0xBBB, 0x60000, 0x61000, K_REFRESH));
         assert_eq!(plan_bounds(&cross), vec![0, 2]);
+    }
+}
+
+fn parse_sendprep_min(raw: Option<&str>, base: Option<u64>) -> Option<u64> {
+    let Some(raw) = raw else {
+        return base;
+    };
+    let text = raw.trim();
+    if text.is_empty() {
+        return base;
+    }
+    if text == "0" || text.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    match text.parse::<u64>() {
+        Ok(v) if v > 0 => Some(v),
+        _ => base,
+    }
+}
+
+fn bm4_sendprep_override(base: Option<u64>) -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<Option<u64>>> = std::sync::OnceLock::new();
+    let cfg = *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("AKITO_BM4_SENDPREP_MIN").ok()?;
+        let t = raw.trim();
+        if t.is_empty() {
+            return None;
+        }
+        let parsed = parse_sendprep_min(Some(t), Some(MIN_WEIGHT));
+        tracing::info!(raw = t, active = ?parsed, "BM4 sendprep min override active (AKITO_BM4_SENDPREP_MIN)");
+        Some(parsed)
+    });
+    match cfg {
+        Some(None) => None,
+        Some(Some(v)) => base.map(|_| v).or(Some(v)),
+        None => base,
+    }
+}
+
+#[cfg(test)]
+mod bm4_sendprep_tests {
+    use super::parse_sendprep_min;
+    #[test]
+    fn sendprep_min_override_parses_default_off_and_numeric() {
+        assert_eq!(parse_sendprep_min(None, Some(96)), Some(96));
+        assert_eq!(parse_sendprep_min(Some(""), Some(96)), Some(96));
+        assert_eq!(parse_sendprep_min(Some("off"), Some(96)), None);
+        assert_eq!(parse_sendprep_min(Some("OFF"), Some(96)), None);
+        assert_eq!(parse_sendprep_min(Some("0"), Some(96)), None);
+        assert_eq!(parse_sendprep_min(Some("256"), Some(96)), Some(256));
+        assert_eq!(parse_sendprep_min(Some("bad"), Some(96)), Some(96));
     }
 }

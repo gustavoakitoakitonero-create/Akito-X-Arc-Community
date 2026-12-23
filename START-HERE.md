@@ -1,10 +1,10 @@
-# Akito X ARC 0.7.0 · Battlemage Edition
+# Akito X ARC 0.7.1 · Battlemage Edition
 
 Windows x64 launcher for Intel Arc. A GPU hang is possible on experimental profiles. Keep the Windows timeout and driver protections enabled.
 
 ## Install or update
 
-1. Download `Akito-X-ARC-0.7.0-win64.zip` and `SHA256SUMS.txt` from the [public release](https://github.com/gustavoakitoakitonero-create/Akito-X-Arc-Community/releases/tag/v0.7.0). Compare the ZIP entry with `Get-FileHash -Algorithm SHA256 .\Akito-X-ARC-0.7.0-win64.zip`. Stop if the hashes differ.
+1. Download `Akito-X-ARC-0.7.1-win64.zip` and `SHA256SUMS.txt` from the [public release](https://github.com/gustavoakitoakitonero-create/Akito-X-Arc-Community/releases/tag/v0.7.1). Compare the ZIP entry with `Get-FileHash -Algorithm SHA256 .\Akito-X-ARC-0.7.1-win64.zip`. Stop if the hashes differ.
 2. Extract the full ZIP to a fresh writable folder outside the game and source trees. Leave your saves and existing data in place. Keep all three programs and both shader folders together.
 3. Open **AkitoX-Arc.exe**. In Settings select your own authorized installation. Check the data and cache folders before playing. The earlier QA profile is separate. Existing Community settings take precedence on upgrades.
 4. Open **Runtimes** and install missing components from their publishers. Check DirectX 12 Agility, SDL3 and XeSS Super Resolution. The launcher also offers FSR. Internet access and the individual runtime terms apply. No vendor DLLs are included.

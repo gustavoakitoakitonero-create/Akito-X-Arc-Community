@@ -1,14 +1,14 @@
-# Akito X ARC 0.7.0 · Battlemage Edition
+# Akito X ARC 0.7.1 · Battlemage Edition
 
 **Open-source Windows launcher for Intel Arc graphics cards.** Akito X ARC is a community fork of VODKA with an integrated Battlemage DX12 renderer. Project author and maintainer · [Gustavo Akito](https://github.com/gustavoakitoakitonero-create). See [upstream authors and licenses](CREDITS.md).
 
-**Up to 28 FPS without Frame Generation** on the Intel Arc B580 during the best five-second window of a two-minute KR06B test. That run averaged **23.41 base FPS**. The result comes from a development build and varies with the scene.
+**Up to 29.8 FPS without Frame Generation** in lighter bay/underwater windows on the Intel Arc B580, **23.22–24.00 base FPS** in two-minute open-world ReBAR Direct runs (**0 pauses >100 ms** in 2,728 frames, **−0.76 GiB VRAM**), and **19.26 base FPS @ 7.6–7.7k draws** in heavy veranda→street testing using the exact public shader pack. Results vary with scene and route.
 
-[Download 0.7.0 for Windows x64](https://github.com/gustavoakitoakitonero-create/Akito-X-Arc-Community/releases/tag/v0.7.0) · [Install or update](START-HERE.md) · [Benchmarks](https://gustavoakitoakitonero-create.github.io/Akito-X-Arc-Site/) · [Changes](CHANGELOG.md)
+[Download 0.7.1 for Windows x64](https://github.com/gustavoakitoakitonero-create/Akito-X-Arc-Community/releases/tag/v0.7.1) · [Install or update](START-HERE.md) · [Benchmarks](https://gustavoakitoakitonero-create.github.io/Akito-X-Arc-Site/) · [Changes](CHANGELOG.md)
 
 ## Português
 
-**Launcher de código aberto para Intel Arc, por Gustavo Akito.** Na B580, o Akito X ARC chegou a **28 FPS sem geração de quadros** durante cinco segundos. A média do percurso completo de dois minutos ficou em **23,41 FPS base**. O ensaio usou a versão experimental KR06B, com saída em Full HD. O desempenho varia com a cena.
+**Launcher de código aberto para Intel Arc, por Gustavo Akito.** A **0.7.1** ativa **ReBAR Direct (`GPU_UPLOAD`)** (`89–92%` do heap e `99,2–99,8%` dos objetos gravados direto na GPU — **398× menos cópias**), coalescimento isolado de `object_send`, otimizações DX12 W1–W6 e **5 novos shaders HLSL abertos** para Intel Xe2 (ArcVI + Darner `v2026.12.22.01` sem `[WaveSize(32)]` + `Gather_Secondary`). Na B580 (1080p, XeSS Equilibrado, RT Hardware, FG OFF): **23,22–24,00 FPS base** (`P50 39,5–40,0 ms`, **0 pausas >100 ms** em 2.728 quadros e **−0,76 GiB VRAM**) no percurso aberto e **19,26 FPS @ 7,6–7,7k draws** na rota pesada veranda→rua. O cache de shaders `larp-shader` da 0.7.0 permanece 100% compatível.
 
 [Instalar ou atualizar](START-HERE.md#instalação-ou-atualização) · [Medição completa](https://gustavoakitoakitonero-create.github.io/Akito-X-Arc-Site/pt-br.html)
 
@@ -34,9 +34,13 @@ Windows 11 x64, Intel Core i7-10700K, 32 GB RAM, Intel Arc B580 12 GB, driver 32
 
 | Development test | Duration | Mean base FPS | What was observed |
 | --- | ---: | ---: | --- |
-| KR06B, individual counters and CPU reuse | 120 s | 23.41 | 2,810 frames. Best five seconds averaged 28.00 FPS |
+| **0.7.1 public shader pack (`W7`, heavy veranda→street)** | 120 s | 17.18 (19.26 @ 7.6–7.7k) | Avg 8,882 draws (peak 13,582); P50 52.69 ms, `prep 6.1 ms`, `small 2.62 ms`, VRAM 8.07 GiB |
+| **0.7.1 ReBAR Direct (`W6C`, open world + bay)** | 120 s | **23.22** | 2,728 frames, **0 pauses >100 ms** (`worst 95.39 ms`), P50 40.03 ms, VRAM 7.78 GiB* |
+| **0.7.1 ReBAR Direct (`W6B`, open world + bay)** | 120 s | **24.00** | 2,951 frames, 1 pause >100 ms (`worst 107.08 ms`), P50 39.50 ms, VRAM 7.71 GiB* |
+| KR06B, individual counters and CPU reuse (0.7.0) | 120 s | 23.41 | 2,810 frames. Best five seconds averaged 28.00 FPS |
 | KR06B, counters, CPU reuse and hybrid uploads | 300 s | 21.74 | Player reported stable image and controls |
-| W1, stationary balcony camera | 120 s | 16.22 | Independent research build, 9.94 FPS 1% low |
+
+*\*Includes 1–2 brief underwater windows (`1.2–3.4k` draws). Even strictly inside matched `5.0–6.5k` and `8.0–9.5k` draw bands, ReBAR Direct delivered +1.5 to +3.0 FPS with −48% `prep_ms`, −57% `submit.small`, and −0.76 to −0.83 GiB VRAM.*
 
 The first test used DX12, Series S, XeSS at 1136 × 640 to 1920 × 1080, hardware RT, a 120 FPS cap and FG off. We counted engine frames in 24 consecutive five-second intervals. The interval from 50 to 55 seconds contained 140 frames. Per-second counts were 28, 27, 27, 30 and 28. The complete sample lasted 120.015 s. The 1% low was 13.05 FPS. P50/P95/P99 frame times were 41.66/59.01/70.87 ms. The route and executable affect results. These measurements do not certify a frame rate for the portable build.
 

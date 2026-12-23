@@ -312,6 +312,9 @@ struct Feed {
 
 #[path = "bm4.rs"]
 mod bm4;
+#[path = "heapfeed/cut_refs.rs"]
+pub(crate) mod cut_refs;
+pub(crate) type CutRefs=cut_refs::Batch<ID3D12Resource>;
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     bm4: None,
@@ -1981,16 +1984,22 @@ fn take_queued_pieces<T>(
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+pub(crate) fn take_for_send(number:u64)->Option<(Vec<Queued>, ID3D12Resource)> {
+    take_for_batch(number,&mut CutRefs::new(),false)
+}
+pub(crate) fn take_for_batch(number:u64, cuts:&mut CutRefs,enabled:bool)->Option<(Vec<Queued>, ID3D12Resource)> {
+    debug_assert_eq!(cuts.len(),0);
+    let share=enabled && !direct_wanted() && !crate::cardzones::times();
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
         feed.early_pending = false;
+        let share=share && feed.direct==0 && feed.heap.is_some() && !direct::in_use();
         if let Feed { bm4: Some(pack), staging, queued, .. } = &mut *feed {
-            pack.drain(staging, queued, number);
+            pack.drain_into(staging,queued,number,share.then_some(&mut *cuts));
         }
-        if feed.queued.is_empty() {
+        if feed.queued.is_empty() && cuts.len()==0 {
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
@@ -2002,7 +2011,8 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     if crate::cardzones::times() {
         lie(&queued);
     }
-    crate::host::bm4_lab::send(queued.len(), queued.iter().map(|r| r.len).sum());
+    cuts.account();
+    crate::host::bm4_lab::send(queued.len()+cuts.len(), queued.iter().map(|r| r.len).sum::<u64>()+cuts.bytes());
     Some((queued, buffer))
 }
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.1 · Battlemage Edition · 2026-12-23
+
+- Enabled the B580-validated **ReBAR Direct** (`GPU_UPLOAD`) stack by default (`LARP_HEAP_DIRECT=1`, `LARP_OBJECT_DIRECT=1`), writing ~89–92% of fed graphics-heap announcements and 99.2–99.8% of buffer-object closes directly into GPU-mapped memory (copy-queue traffic cut from 31.11 to 0.078 MB/frame, ~398× reduction).
+- Added isolated texture-object upload coalescing (`AKITO_BM4_COALESCE_TEX_SENDS=obj`) decoupled from `LARP_COALESCE_SENDS`, eliminating the ~1.6 ms upload bubble without the +2.0 ms CPU submit overhead.
+- Enabled validated W1–W6 DX12 runtime optimizations (`AKITO_BM4_LATE_MOST=768`, `AKITO_BM4_CUT_REFS=shared`, `LARP_QUEUE_COALESCE=1`, `AKITO_BM4_COALESCE_MAX=256`, `AKITO_BM4_PIECES_IN_PLACE=1`, `AKITO_BM4_TEX_STREAM_OPT=1`, `AKITO_BM4_VIEW_CACHE_HOST_KEY=1`, `AKITO_BM4_SKIP_TITLE_CLWB=1`, `AKITO_BM4_SKIP_YIELD=1`, `AKITO_BM4_PARALLEL=combined`, `AKITO_BM4_SENDPREP_MIN=off`). All revert cleanly with `AKITO_BM4_DISABLE=1`.
+- Added 5 open-source Intel-only HLSL compute shaders (`build.rs` compiles `403 → 413` DXILs for Intel heaps while leaving non-Intel outputs byte-identical and `larp-shader` untouched for 100% cache reuse):
+  - `eae3498e6553afa8` (Xe2 shadow-count wave reduction, adapted from ArcVI).
+  - `34fb51b8a0312e82` (Xe2 GI table-read coalescing, adapted from ArcVI).
+  - `2dc364df5d3278b8`, `940c2635dc1312f4`, `f0c91b4d2578f5bf` (Phase 1 Lighting SSRP GI & Material Masks adapted from TrustNo1/Darner `v2026.12.22.01` `bfa34126`, originally VODKA/skuza and Whiskey/nerofrizzy; removed NVIDIA `[WaveSize(32)]` for native Intel Xe2 SIMD sizing, raw buffer loads −29% to −45%, barriers 5→0).
+- Fused consecutive scalar reads in `gather_classified.hlsli` (`378 → 334` raw loads) and `gather_secondary.hlsli` (`255 → 236` raw loads).
+- **Physical Intel Arc B580 benchmarks (1080p, XeSS Balanced, RT Hardware, FG OFF):**
+  - Open-world ReBAR stack (`W6C`, 2,728 frames): **23.22 avg FPS**, **P50 40.03 ms**, **P99 76.73 ms**, **worst 95.39 ms (0 pauses >100 ms!)**, **VRAM 7.78 GiB (−0.76 GiB)**, **RAM 20.75 GiB**, `prep 5.4 ms`, `small 2.12 ms`. (`W6B` averaged **24.00 FPS / P50 39.50 ms / VRAM 7.71 GiB**; note: includes 1–2 underwater windows.)
+  - Public-only shader validation (`W7`, heavy veranda→street route, avg 8,882 draws, peak 13,582 draws): **19.26 FPS @ 7.6–7.7k draws** (+0.44 vs 0.7.0-era W4C), **17.79 FPS @ 8.6–9.1k draws**, **P50 52.69 ms**, `prep 6.1 ms (−24%)`, `small 2.62 ms (−42%)`, `VRAM 8.07 GiB`, zero visual regressions.
+
 ## 0.7.0 · Battlemage Edition · 2026-12-21
 
 - Integrated the Battlemage Unified renderer, Intel shader replacements, mesh and resource handling, and SDL input support in the Akito X ARC launcher.

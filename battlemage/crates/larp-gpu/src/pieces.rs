@@ -811,7 +811,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    let (read, how) = bm4_read_system(system, into);
+    match how {
+        Bm4SystemRead::InPlace => BM4_PIECES_STATS[0].fetch_add(1, Ordering::Relaxed),
+        Bm4SystemRead::Faulted => BM4_PIECES_STATS[1].fetch_add(1, Ordering::Relaxed),
+        Bm4SystemRead::Guarded => BM4_PIECES_STATS[2].fetch_add(1, Ordering::Relaxed),
+    };
+    if !read {
         add(UNREADABLE, 1);
     }
     let mut g = state();
@@ -1555,5 +1561,115 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+static BM4_PIECES_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn bm4_pieces_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("AKITO_BM4_PIECES_IN_PLACE").as_deref() == Ok("1");
+        if on {
+            tracing::info!("BM4 pieces in-place read active (AKITO_BM4_PIECES_IN_PLACE=1, VODKA 72b29214)");
+        }
+        on
+    })
+}
+
+pub(crate) fn bm4_pieces_report(frames: f64) {
+    if !bm4_pieces_in_place() || frames <= 0.0 {
+        return;
+    }
+    let [in_place, faulted, guarded] = BM4_PIECES_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if in_place + faulted + guarded > 0 {
+        tracing::info!(
+            "BM4 pieces read frames={frames:.0} in_place={in_place} faulted={faulted} guarded={guarded}"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bm4SystemRead {
+    InPlace,
+    Faulted,
+    Guarded,
+}
+
+fn bm4_read_system(system: usize, into: &mut [u8]) -> (bool, Bm4SystemRead) {
+    let in_arena = bm4_pieces_in_place() && crate::pager::in_arena(system, into.len());
+    bm4_read_system_with(
+        system,
+        into,
+        in_arena,
+        |src, dst, len| crate::safecopy::copy_known(src, dst, len),
+        crate::host::read_title,
+    )
+}
+
+fn bm4_read_system_with(
+    system: usize,
+    into: &mut [u8],
+    in_arena: bool,
+    in_place: impl FnOnce(*const u8, *mut u8, usize) -> bool,
+    guarded: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> (bool, Bm4SystemRead) {
+    if !in_arena {
+        return (guarded(system as *const u8, into), Bm4SystemRead::Guarded);
+    }
+    if in_place(system as *const u8, into.as_mut_ptr(), into.len()) {
+        return (true, Bm4SystemRead::InPlace);
+    }
+    (guarded(system as *const u8, into), Bm4SystemRead::Faulted)
+}
+
+#[cfg(test)]
+mod bm4_pieces_in_place_tests {
+    use super::*;
+
+    #[test]
+    fn bm4_pieces_in_place_copies_and_falls_back_on_fault() {
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut dst = [0u8; 8];
+        let (ok, how) = bm4_read_system_with(
+            src.as_ptr() as usize,
+            &mut dst,
+            true,
+            |s, d, n| {
+                unsafe { std::ptr::copy_nonoverlapping(s, d, n) };
+                true
+            },
+            |_, _| unreachable!(),
+        );
+        assert_eq!((ok, how, dst), (true, Bm4SystemRead::InPlace, src));
+
+        let mut dst2 = [0u8; 8];
+        let (ok2, how2) = bm4_read_system_with(
+            src.as_ptr() as usize,
+            &mut dst2,
+            true,
+            |_, d, _| {
+                unsafe { *d = 99 };
+                false
+            },
+            |_, out| {
+                out.copy_from_slice(&src);
+                true
+            },
+        );
+        assert_eq!((ok2, how2, dst2), (true, Bm4SystemRead::Faulted, src));
+
+        let mut dst3 = [0u8; 8];
+        let (ok3, how3) = bm4_read_system_with(
+            src.as_ptr() as usize,
+            &mut dst3,
+            false,
+            |_, _, _| unreachable!(),
+            |_, out| {
+                out.copy_from_slice(&src);
+                true
+            },
+        );
+        assert_eq!((ok3, how3, dst3), (true, Bm4SystemRead::Guarded, src));
     }
 }

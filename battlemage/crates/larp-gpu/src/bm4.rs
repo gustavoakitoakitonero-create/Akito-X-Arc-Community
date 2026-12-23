@@ -179,6 +179,10 @@ impl Packed {
     }
 
     pub(super) fn drain(&mut self, staging: &mut Staging, out: &mut Vec<Queued>, number: u64) {
+        self.drain_into(staging,out,number,None);
+    }
+    pub(super) fn drain_into(&mut self, staging: &mut Staging, out: &mut Vec<Queued>, number: u64,
+        shared: Option<&mut super::CutRefs>) {
         if self.spans.is_empty() {
             return;
         }
@@ -193,11 +197,28 @@ impl Packed {
         let before = self.spans.len();
         let existing = out.len();
         let (data, padding) = if self.limit != 0 {
-            adapt(&mut self.spans, &self.protected, extra, self.limit)
+            if use_span_planner(self.hybrid) {
+                let before = self.spans.len();
+                let bytes = bm4_span::plan(&mut self.spans, &self.protected, extra, self.limit);
+                if before >= 128 {
+                    static OBSERVED: std::sync::Once = std::sync::Once::new();
+                    OBSERVED.call_once(|| tracing::info!(
+                        before, after = self.spans.len(), "BM4 CPU span planner active"
+                    ));
+                }
+                bytes
+            } else {
+                adapt(&mut self.spans, &self.protected, extra, self.limit)
+            }
         } else {
             compact(&mut self.spans, &self.protected, extra);
             (self.spans.iter().map(|&(a, b)| b - a).sum(), 0)
         };
+        let mut shared=shared.filter(|_| self.hybrid
+            && self.slots.iter().all(|r|r.piece.arena.is_some()));
+        if let Some(ref mut cuts)=shared {
+            if !cuts.reserve(self.spans.len(),self.slots.len()){shared=None;}
+        }
         let mut slot = 0;
         let mut used = 0;
         for (mut from, end) in self.spans.drain(..) {
@@ -211,6 +232,9 @@ impl Packed {
                 unsafe {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), r.piece.data.add(used), count)
                 };
+                if let Some(ref mut cuts)=shared {
+                    cuts.push(slot, &r.piece.buffer, r.piece.offset + used as u64, at as u64, count as u64);
+                } else {
                 out.push(Queued {
                     buffer: r.piece.buffer.clone(),
                     arena: r.piece.arena,
@@ -219,6 +243,7 @@ impl Packed {
                     len: count as u64,
                     pieces: 0,
                 });
+                }
                 from += count;
                 used += count;
                 if used == r.len {
@@ -235,7 +260,7 @@ impl Packed {
         self.free = 0;
         crate::host::bm4_lab::copies(
             before,
-            out.len() - existing,
+            out.len() - existing + shared.as_deref().map_or(0,|x|x.len()),
             data,
             padding,
             started.elapsed().as_nanos() as u64,
@@ -556,4 +581,18 @@ mod hybrid_tests {
         }
         assert!(fast > 0 && fallback > 0);
     }
+}
+
+#[path = "bm4_span.rs"]
+mod bm4_span;
+
+fn use_span_planner(hybrid: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    hybrid && *ON.get_or_init(|| std::env::var("AKITO_BM4_SPAN").as_deref() == Ok("ordered"))
+}
+
+#[cfg(test)]
+mod span_checks {
+    use super::*;
+    include!("bm4_span_test.rs");
 }

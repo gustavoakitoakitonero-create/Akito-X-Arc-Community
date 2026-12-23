@@ -140,8 +140,11 @@ fn bm4_admit_once_per_late_batch() {
         }
     }
 }
+fn fits_with(held: usize, next: usize, limit: usize) -> bool {
+    held <= limit.saturating_sub(next)
+}
 fn fits(held: usize, next: usize) -> bool {
-    held <= super::LATE_MOST.saturating_sub(next)
+    fits_with(held, next, super::late_most())
 }
 pub(super) fn admit(next: usize) {
     if next == 0 || !reserve_enabled() {
@@ -164,10 +167,11 @@ pub(super) fn admitted(held: usize, next: usize) {
         return;
     }
     ADMIT[4].fetch_max(held as u64, Relaxed);
-    if next > super::LATE_MOST {
+    let limit = super::late_most();
+    if next > limit {
         ADMIT[5].fetch_add(1, Relaxed);
     }
-    if held > super::LATE_MOST.max(next) {
+    if held > limit.max(next) {
         ADMIT[6].fetch_add(1, Relaxed);
     }
 }
@@ -284,4 +288,42 @@ impl super::Host {
         list.mark_title();
         Ok((list, lease))
     }
+}
+
+#[test]
+fn bm4_late_most_parse_and_fits_invariants() {
+    assert_eq!(super::parse_late_most(None, true), 256);
+    assert_eq!(super::parse_late_most(Some("512"), false), 256);
+    assert_eq!(super::parse_late_most(Some("256"), true), 256);
+    assert_eq!(super::parse_late_most(Some("384"), true), 384);
+    assert_eq!(super::parse_late_most(Some("512"), true), 512);
+    assert_eq!(super::parse_late_most(Some("768"), true), 768);
+    assert_eq!(super::parse_late_most(Some("1024"), true), 1024);
+    assert_eq!(super::parse_late_most(Some("128"), true), 256);
+    assert_eq!(super::parse_late_most(Some("1025"), true), 256);
+    assert_eq!(super::parse_late_most(Some("abc"), true), 256);
+
+    for limit in [256usize, 384, 512, 768] {
+        for held in [0usize, 1, 60, 196, 255, 256, 384, 512, 768] {
+            for next in [1usize, 26, 30, 34, 196, 256, 512, 768, 769] {
+                assert_eq!(
+                    fits_with(held, next, limit),
+                    held == 0 || held + next <= limit
+                );
+            }
+        }
+    }
+    // Replay veranda batch sequence [196, 26, 30, 34, 1] (total=287):
+    // Under 512, zero waits are required and peak is 287 <= 512.
+    let mut n = 0usize;
+    let mut waits = 0usize;
+    for count in [196usize, 26, 30, 34, 1] {
+        if !fits_with(n, count, 512) {
+            waits += 1;
+            n = 0;
+        }
+        n += count;
+    }
+    assert_eq!(waits, 0);
+    assert_eq!(n, 287);
 }

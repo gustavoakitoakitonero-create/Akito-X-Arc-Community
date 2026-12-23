@@ -3434,7 +3434,7 @@ extern "system" fn resolve_queries(
         if let Some(list) = host_list(this) {
             list.queries().hold(answers);
         }
-        for (i, &from) in at.iter().enumerate() {
+        for (i, from) in at.enumerate() {
             // SAFETY: inside the buffer, checked above.
             let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
             defer_write(this, to as u64, Written::Answer(from), 8);
@@ -4063,6 +4063,10 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    #[cfg(test)]
+    pub(crate) fn always_met() -> Self {
+        Self { address: 0, comparison: 8, reference: 0, mask: None }
+    }
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not

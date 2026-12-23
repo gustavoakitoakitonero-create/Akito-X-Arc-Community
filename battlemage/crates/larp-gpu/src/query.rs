@@ -11,6 +11,8 @@
 //! the resolving list has run (`crate::list` `resolve_queries`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[path = "query/bm4_visibility.rs"]
+pub(crate) mod bm4_visibility;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -142,7 +144,8 @@ static FUNCTIONS: Table<24> = {
 /// queries answered: the heap's answers (to be held by the resolving list)
 /// and the address of each answer of `first..first + n` that is in the heap
 /// (the rest are not resolved, counted). `None`: not one the layer answers.
-pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, Vec<usize>)> {
+pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, bm4_visibility::Addresses)> {
+    bm4_visibility::resolve(kind,n);
     count(C_RESOLVES + type_place(kind), 1);
     count(C_RESOLVED + type_place(kind), u64::from(n));
     if kind != OCCLUSION {
@@ -152,7 +155,7 @@ pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc
     let end = first.saturating_add(n);
     let inside = end.min(heap.desc.count);
     count(C_RESOLVED_BEYOND, u64::from(end - inside.max(first)));
-    let at = (first..inside).map(|i| heap.answers.answer(i)).collect();
+    let at = bm4_visibility::Addresses::new(&heap.answers,first..inside,bm4_visibility::mode()==bm4_visibility::Mode::Stream);
     Some((heap.answers.clone(), at))
 }
 
@@ -177,6 +180,7 @@ pub(crate) fn landed(at: usize) -> u64 {
         };
         count(C_BANDS + band, 1);
     }
+    bm4_visibility::landed(value);
     value
 }
 
@@ -309,7 +313,7 @@ pub(crate) struct Open {
     recorded: u64,
     /// The host slots of its segments on this list whose steps are not
     /// recorded yet ([`Queries::flush`]).
-    slots: Vec<u32>,
+    slots: bm4_visibility::Slots,
     /// Begun on this list, its step from zero not recorded yet.
     fresh: bool,
     segments: u32,
@@ -337,7 +341,7 @@ impl Queries {
         if std::mem::take(&mut o.fresh) {
             list.defer_write(at, crate::queue::Written::Own(0), 8);
         }
-        for slot in o.slots.drain(..) {
+        for slot in o.slots.drain() {
             let chunk = &self.chunks[(slot / CHUNK) as usize];
             // SAFETY: inside the chunk's mapping.
             let from = unsafe { chunk.data.add((slot % CHUNK) as usize) } as usize;
@@ -416,6 +420,7 @@ fn finish(list: &crate::host::HostList, q: &Open) {
     } else {
         None
     };
+    bm4_visibility::finish(q.segments, why.is_some());
     if let Some(why) = why {
         count(why, 1);
         list.defer_write(q.answers.answer(q.index) as *mut u8, crate::queue::Written::Own(OLD), 8);
@@ -504,7 +509,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         index,
         draws: 0,
         recorded: 0,
-        slots: Vec::new(),
+        slots: bm4_visibility::Slots::new(bm4_visibility::mode()==bm4_visibility::Mode::Stream),
         fresh: true,
         segments: 0,
         cut: false,

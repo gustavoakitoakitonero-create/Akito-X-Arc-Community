@@ -665,6 +665,8 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-HostList SRV deduplication keyed by host target (AKITO_BM4_VIEW_CACHE_HOST_KEY=1).
+    host_views: crate::host::FastMap<Bm4HostViewKey, u32>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -1054,6 +1056,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.host_views.clear();
         self.tables_gone = true;
     }
 }
@@ -2813,6 +2816,7 @@ impl State {
             lent,
             singles,
             list_views,
+            host_views,
             tables_gone,
             upload_blocks,
             part,
@@ -2890,6 +2894,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        host_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -7215,10 +7220,23 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    let len = u64::from(size).next_multiple_of(256);
+                    let raw_key = Bm4HostViewKey::Raw {
+                        heap: heap_key,
+                        resource: buffer.as_raw() as usize,
+                        offset,
+                        len,
+                    };
+                    let index = if let Some(reused) = self.bm4_reused_view(&raw_key, true) {
+                        reused
+                    } else {
+                        let index = self.single(heap_key, host)?;
+                        // (With the room a constant buffer view of them had:
+                        // each source holds them on 256 bytes.)
+                        host.raw_at(index, &buffer, offset, len);
+                        self.bm4_made_view(raw_key, index, true);
+                        index
+                    };
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
@@ -7231,13 +7249,7 @@ impl State {
             Some(view) => {
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
-                    None => {
-                        let index = self.single(heap_key, host)?;
-                        if let Some(resource) = host.make_held(index, &view) {
-                            self.held.push(HeldResource(resource));
-                        }
-                        index
-                    }
+                    None => self.bm4_make_or_reuse_held(heap_key, host, &view)?,
                 };
                 null_read(&view);
                 let steady = after(&view, None);
@@ -7271,10 +7283,7 @@ impl State {
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
-        let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource(resource));
-        }
+        let index = self.bm4_make_or_reuse_held(heap_key, host, &view)?;
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         Some(index)
@@ -7294,10 +7303,7 @@ impl State {
         twin: &View,
         kind: ResourceType,
     ) -> Option<u32> {
-        let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, twin) {
-            self.held.push(HeldResource(resource));
-        }
+        let index = self.bm4_make_or_reuse_held(heap_key, host, twin)?;
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(index)
@@ -9815,5 +9821,132 @@ mod picks_tests {
         assert!(log.ops.lock().unwrap().is_empty());
         assert!(host_list.untouched());
         assert_eq!(state.pipeline, fake_pipeline as usize);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Bm4HostViewKey {
+    Raw { heap: usize, resource: usize, offset: u64, len: u64 },
+    ObjectTex { heap: usize, resource: usize, desc: Option<[u32; 10]> },
+}
+
+// [raw_made, raw_reused, tex_made, tex_reused, other_made]
+static BM4_VIEW_CACHE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn bm4_view_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("AKITO_BM4_VIEW_CACHE_HOST_KEY").as_deref() == Ok("1");
+        if on {
+            tracing::info!("BM4 host-keyed view cache active (AKITO_BM4_VIEW_CACHE_HOST_KEY=1, VODKA b28b04aa)");
+        }
+        on
+    })
+}
+
+pub(crate) fn bm4_view_cache_report(frames: f64) {
+    if !bm4_view_cache_enabled() || frames <= 0.0 {
+        return;
+    }
+    let [raw_m, raw_r, tex_m, tex_r, other_m] =
+        BM4_VIEW_CACHE_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if raw_m + raw_r + tex_m + tex_r + other_m > 0 {
+        tracing::info!(
+            "BM4 view cache frames={frames:.0} raw_made={:.1}/f raw_reused={:.1}/f tex_made={:.1}/f tex_reused={:.1}/f other_made={:.1}/f",
+            raw_m as f64 / frames,
+            raw_r as f64 / frames,
+            tex_m as f64 / frames,
+            tex_r as f64 / frames,
+            other_m as f64 / frames,
+        );
+    }
+}
+
+impl State {
+    #[inline]
+    fn bm4_reused_view(&self, key: &Bm4HostViewKey, is_raw: bool) -> Option<u32> {
+        if !bm4_view_cache_enabled() {
+            return None;
+        }
+        let slot = *self.host_views.get(key)?;
+        BM4_VIEW_CACHE_STATS[if is_raw { 1 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+        Some(slot)
+    }
+
+    #[inline]
+    fn bm4_made_view(&mut self, key: Bm4HostViewKey, slot: u32, is_raw: bool) {
+        if bm4_view_cache_enabled() {
+            self.host_views.insert(key, slot);
+            BM4_VIEW_CACHE_STATS[if is_raw { 0 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn bm4_make_or_reuse_held(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        view: &View,
+    ) -> Option<u32> {
+        if bm4_view_cache_enabled()
+            && let View::Shader(res_id, desc) = view
+            && let Some(copy) = crate::resource::host_copy(*res_id as crate::object::This)
+        {
+            let key = Bm4HostViewKey::ObjectTex {
+                heap: heap_key,
+                resource: copy.texture.as_raw() as usize,
+                desc: *desc,
+            };
+            if let Some(reused) = self.bm4_reused_view(&key, false) {
+                return Some(reused);
+            }
+            let index = self.single(heap_key, host)?;
+            if let Some(resource) = host.make_held(index, view) {
+                let same_tex = resource.as_raw() as usize == copy.texture.as_raw() as usize;
+                self.held.push(HeldResource(resource));
+                if same_tex {
+                    self.bm4_made_view(key, index, false);
+                } else {
+                    BM4_VIEW_CACHE_STATS[4].fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                BM4_VIEW_CACHE_STATS[4].fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(index);
+        }
+        let index = self.single(heap_key, host)?;
+        if let Some(resource) = host.make_held(index, view) {
+            self.held.push(HeldResource(resource));
+        }
+        if bm4_view_cache_enabled() {
+            BM4_VIEW_CACHE_STATS[4].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(index)
+    }
+}
+
+#[cfg(test)]
+mod bm4_view_cache_tests {
+    use super::*;
+
+    #[test]
+    fn host_view_key_separates_heap_offset_len_and_desc() {
+        let mut map: crate::host::FastMap<Bm4HostViewKey, u32> = Default::default();
+        let k1 = Bm4HostViewKey::Raw { heap: 1, resource: 0x1000, offset: 0, len: 256 };
+        let k2 = Bm4HostViewKey::Raw { heap: 2, resource: 0x1000, offset: 0, len: 256 };
+        let k3 = Bm4HostViewKey::Raw { heap: 1, resource: 0x1000, offset: 256, len: 256 };
+        let k4 = Bm4HostViewKey::ObjectTex { heap: 1, resource: 0x2000, desc: None };
+        let k5 = Bm4HostViewKey::ObjectTex { heap: 1, resource: 0x2000, desc: Some([1; 10]) };
+        map.insert(k1, 10);
+        map.insert(k2, 20);
+        map.insert(k3, 30);
+        map.insert(k4, 40);
+        map.insert(k5, 50);
+        assert_eq!(map.get(&k1), Some(&10));
+        assert_eq!(map.get(&k2), Some(&20));
+        assert_eq!(map.get(&k3), Some(&30));
+        assert_eq!(map.get(&k4), Some(&40));
+        assert_eq!(map.get(&k5), Some(&50));
+        map.clear();
+        assert!(map.is_empty());
     }
 }

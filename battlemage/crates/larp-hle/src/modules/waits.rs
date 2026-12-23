@@ -27,12 +27,66 @@ extern "system" fn Sleep(_ms: u32) {
 }
 
 /// `Sleep(ms)` called from `caller`.
+const BM4_TASK_YIELD_RETURN: usize = 0x0098_6B03;
+const BM4_YIELD_CALLER: (usize, &[u8]) = (
+    0x0098_6AF0,
+    &[
+        0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0xB9, 0x01, 0x00, 0x00, 0x00,
+        0xE8, 0x1D, 0x8F, 0x79, 0xFF, 0x8B, 0x56, 0x08, 0x48, 0x89, 0xF1, 0x41, 0xB0, 0x01,
+    ],
+);
+const BM4_YIELD_CLAIM: (usize, &[u8]) = (
+    0x0011_FA29,
+    &[
+        0x48, 0x8D, 0x15, 0xEC, 0xA6, 0x87, 0x09, 0x41, 0xB0, 0x01, 0x48, 0x8B, 0x00, 0x89, 0x88, 0xF0, 0x0F, 0x00,
+        0x00, 0x89, 0xC9, 0x31, 0xC0, 0xF0, 0x44, 0x0F, 0xB0, 0x04, 0x11, 0x0F, 0x84, 0x44, 0x14, 0xE9, 0x04, 0xC3,
+    ],
+);
+const BM4_YIELD_TAIL: (usize, &[u8]) = (
+    0x04FB_0E90,
+    &[0x31, 0xC9, 0x48, 0xFF, 0x25, 0xFF, 0x2C, 0x7E, 0x01],
+);
+
+static BM4_SKIP_YIELD_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn bm4_skip_yield_armed(base: usize) -> bool {
+    static ARMED: OnceLock<bool> = OnceLock::new();
+    *ARMED.get_or_init(|| {
+        if std::env::var("AKITO_BM4_SKIP_YIELD").as_deref() != Ok("1") {
+            return false;
+        }
+        let ok = [BM4_YIELD_CALLER, BM4_YIELD_CLAIM, BM4_YIELD_TAIL].iter().all(|(rva, expected)| {
+            // SAFETY: retail title image is mapped at `base`; caller just returned from `base + 0x986b03`.
+            let slice = unsafe { std::slice::from_raw_parts((base + *rva) as *const u8, expected.len()) };
+            slice == *expected
+        });
+        if ok {
+            tracing::info!("BM4 skip task Sleep(0) armed at title+{BM4_TASK_YIELD_RETURN:#x} (AKITO_BM4_SKIP_YIELD=1, VODKA d16acabf)");
+        } else {
+            tracing::warn!("BM4 skip task Sleep(0): byte verification failed, keeping title Sleep(0)");
+        }
+        ok
+    })
+}
+
 extern "system" fn sleep_from(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
-    let place = runtime::main_image()
-        .and_then(|base| caller.checked_sub(base))
+    let base = runtime::main_image();
+    let place = base
+        .and_then(|b| caller.checked_sub(b))
         .unwrap_or(0);
+    if ms == 0 && place == BM4_TASK_YIELD_RETURN {
+        if let Some(b) = base
+            && bm4_skip_yield_armed(b)
+        {
+            let n = BM4_SKIP_YIELD_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 1 || (n >= 256 && n.is_power_of_two()) {
+                tracing::info!("BM4 waits: skipped recording task Sleep(0) at title+{place:#x} (skipped={n})");
+            }
+            return;
+        }
+    }
     // SAFETY: plain wait.
     larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
         windows_sys::Win32::System::Threading::Sleep(ms)

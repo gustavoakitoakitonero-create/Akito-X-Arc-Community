@@ -7955,6 +7955,34 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
+const LATE_MOST_MAX: usize = 1024;
+
+pub(crate) fn parse_late_most(raw: Option<&str>, is_b580: bool) -> usize {
+    if !is_b580 {
+        return LATE_MOST;
+    }
+    match raw.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(v) if (LATE_MOST..=LATE_MOST_MAX).contains(&v) => v,
+        _ => LATE_MOST,
+    }
+}
+
+pub(crate) fn late_most() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let is_b580 = is_intel() && host_device_id() == 0xe20b;
+        let raw = std::env::var("AKITO_BM4_LATE_MOST").ok();
+        let val = parse_late_most(raw.as_deref(), is_b580);
+        if val != LATE_MOST {
+            tracing::info!(
+                default = LATE_MOST,
+                active = val,
+                "BM4 LATE_MOST override active on Intel Arc B580"
+            );
+        }
+        val
+    })
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -10092,6 +10120,13 @@ fn late_line(frames: f64) {
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
         bm4_submit::emit(frames, &w);
+        crate::heapfeed::cut_refs::report(frames);
+        crate::queue::bm4_coalesce_report(frames);
+        crate::pieces::bm4_pieces_report(frames);
+        crate::shadow::bm4_offlock_report(frames);
+        bm4_tex_send_report(frames);
+        bm4_coalesce_tex_report(frames);
+        crate::draw::bm4_view_cache_report(frames);
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
@@ -10832,12 +10867,13 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
+        let mut cuts=crate::heapfeed::CutRefs::new();
         let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
+            crate::heapfeed::take_for_batch(number,&mut cuts,crate::heapfeed::cut_refs::enabled())
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up.len() + cuts.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
@@ -10875,11 +10911,16 @@ impl Host {
                         len: q.len,
                     });
                 }
+                cuts.each(|owner,r| copies.push(CopyRef {
+                    class:CopyClass::Heap, to:buffer, from:owner,
+                    offset:r.offset, at:r.at, len:r.len,
+                }));
             }
             if heap.is_none() || !bm4_scatter::send(self, number, &copies) {
                 self.copy_send_refs(number, &copies);
             }
             drop(copies);
+            drop(cuts);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -11422,12 +11463,30 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        let track = crate::texevents::bm4_tex_stream_track();
+        let t0 = track.then(std::time::Instant::now);
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
-        if let Some(drained) = crate::texevents::take() {
+        let t1 = t0.map(|s| {
+            let n = std::time::Instant::now();
+            BM4_TEX_SEND_US[0].fetch_add(n.duration_since(s).as_micros() as u64, Ordering::Relaxed);
+            n
+        });
+        let drained = crate::texevents::take();
+        let t2 = t1.map(|s| {
+            let n = std::time::Instant::now();
+            BM4_TEX_SEND_US[1].fetch_add(n.duration_since(s).as_micros() as u64, Ordering::Relaxed);
+            n
+        });
+        if let Some(drained) = drained {
             self.texture_drain(number, drained);
         }
+        let t3 = t2.map(|s| {
+            let n = std::time::Instant::now();
+            BM4_TEX_SEND_US[2].fetch_add(n.duration_since(s).as_micros() as u64, Ordering::Relaxed);
+            n
+        });
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -11437,6 +11496,11 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
+        let t4 = t3.map(|s| {
+            let n = std::time::Instant::now();
+            BM4_TEX_SEND_US[3].fetch_add(n.duration_since(s).as_micros() as u64, Ordering::Relaxed);
+            n
+        });
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
@@ -11452,6 +11516,9 @@ impl Host {
                 );
                 crate::texevents::nulled();
             }
+        }
+        if let Some(s) = t4 {
+            BM4_TEX_SEND_US[4].fetch_add(s.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 
@@ -11495,7 +11562,7 @@ impl Host {
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
             let sent = unsafe {
-                (|| -> windows::core::Result<()> {
+                (|| -> windows::core::Result<bool> {
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
@@ -11520,22 +11587,35 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
+                    let mut queued = false;
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if bm4_coalesce_tex_sends() {
+                            queued = self.execute_or_queue_graphics_counted(list.cast()?);
+                        } else {
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        }
                         Ok(())
                     })?;
-                    Ok(())
+                    Ok(queued)
                 })()
             };
-            if let Err(e) = sent {
-                fail(format_args!("the texture events' uploads could not be sent ({e})"));
-            }
+            let drain_queued = match sent {
+                Ok(q) => q,
+                Err(e) => fail(format_args!("the texture events' uploads could not be sent ({e})")),
+            };
             for (h, _) in &textures {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            if drain_queued {
+                BM4_COALESCE_TEX_STATS[2].fetch_add(1, Ordering::Relaxed);
+            } else {
+                if bm4_coalesce_tex_sends() {
+                    BM4_COALESCE_TEX_STATS[3].fetch_add(1, Ordering::Relaxed);
+                }
+                self.card_sent(crate::queues::GRAPHICS);
+            }
         }
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(
@@ -11584,6 +11664,11 @@ impl Host {
             let key = std::sync::Arc::as_ptr(hosted) as usize;
             if let Some(&i) = index.get(&key) {
                 return Some(i);
+            }
+            if hosted.made().is_some() {
+                BM4_TEX_SEND_US[5].fetch_add(1, Ordering::Relaxed);
+            } else {
+                BM4_TEX_SEND_US[6].fetch_add(1, Ordering::Relaxed);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() {
@@ -11642,7 +11727,7 @@ impl Host {
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
-            (|| -> windows::core::Result<()> {
+            (|| -> windows::core::Result<bool> {
                 let mut barriers = Vec::new();
                 for op in &ops {
                     match op {
@@ -11793,17 +11878,23 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
+                let mut queued = false;
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if bm4_coalesce_tex_sends() {
+                        queued = self.execute_or_queue_graphics_counted(list.cast()?);
+                    } else {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })?;
-                Ok(())
+                Ok(queued)
             })()
         };
-        if let Err(e) = sent {
-            fail(format_args!("the mip handles' copies could not be sent ({e})"));
-        }
+        let mips_queued = match sent {
+            Ok(q) => q,
+            Err(e) => fail(format_args!("the mip handles' copies could not be sent ({e})")),
+        };
         for s in &seen {
             s.hosted.drained();
         }
@@ -11818,7 +11909,14 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if mips_queued {
+            BM4_COALESCE_TEX_STATS[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            if bm4_coalesce_tex_sends() {
+                BM4_COALESCE_TEX_STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
         drop(seen);
@@ -12078,7 +12176,7 @@ impl Host {
         // upload buffers (retired below, held until then), footprints
         // inside them.
         let sent = unsafe {
-            (|| -> windows::core::Result<()> {
+            (|| -> windows::core::Result<bool> {
                 crate::barriers::record_textures(&list, &to_copy);
                 for (u, u_keep) in uploads.iter().zip(&keep) {
                     for (&(subresource, footprint), &kept) in u.copies.iter().zip(u_keep) {
@@ -12100,19 +12198,34 @@ impl Host {
                 }
                 crate::barriers::record_textures(&list, &back);
                 crate::cardzones::layer_close(&list);
+                let mut queued = false;
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if bm4_coalesce_obj_only() {
+                        queued = self.execute_or_queue_obj(list.cast()?);
+                    } else if bm4_coalesce_tex_sends() {
+                        queued = self.execute_or_queue_graphics_counted(list.cast()?);
+                    } else {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })?;
-                Ok(())
+                Ok(queued)
             })()
         };
-        if let Err(e) = sent {
-            fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
-        }
+        let obj_queued = match sent {
+            Ok(q) => q,
+            Err(e) => fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})")),
+        };
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if obj_queued {
+            BM4_COALESCE_TEX_STATS[0].fetch_add(1, Ordering::Relaxed);
+        } else {
+            if bm4_coalesce_obj_only() || bm4_coalesce_tex_sends() {
+                BM4_COALESCE_TEX_STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         if let Some(stats) = diag_stats {
             struct ObjectSendDiag {
                 last_log: std::time::Instant,
@@ -12279,7 +12392,7 @@ impl Host {
         // upload buffers (retired below, held until then), footprints
         // inside them.
         let sent = unsafe {
-            (|| -> windows::core::Result<()> {
+            (|| -> windows::core::Result<bool> {
                 crate::barriers::record_textures(&list, &to_copy);
                 for u in &uploads {
                     for &(subresource, footprint) in &u.copies {
@@ -12298,19 +12411,34 @@ impl Host {
                 }
                 crate::barriers::record_textures(&list, &back);
                 crate::cardzones::layer_close(&list);
+                let mut queued = false;
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if bm4_coalesce_obj_only() {
+                        queued = self.execute_or_queue_obj(list.cast()?);
+                    } else if bm4_coalesce_tex_sends() {
+                        queued = self.execute_or_queue_graphics_counted(list.cast()?);
+                    } else {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })?;
-                Ok(())
+                Ok(queued)
             })()
         };
-        if let Err(e) = sent {
-            fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
-        }
+        let obj_queued = match sent {
+            Ok(q) => q,
+            Err(e) => fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})")),
+        };
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if obj_queued {
+            BM4_COALESCE_TEX_STATS[0].fetch_add(1, Ordering::Relaxed);
+        } else {
+            if bm4_coalesce_obj_only() || bm4_coalesce_tex_sends() {
+                BM4_COALESCE_TEX_STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         for u in uploads {
             match u.video {
@@ -13893,6 +14021,10 @@ impl Host {
     /// ([`Host::compute_lists`]), whatever ran on the graphics queue after
     /// it.
     fn execute_or_queue_graphics(&self, list: ID3D12CommandList) {
+        let _ = self.execute_or_queue_graphics_counted(list);
+    }
+
+    fn execute_or_queue_graphics_counted(&self, list: ID3D12CommandList) -> bool {
         let queued = PRE_GRAPHICS.with(|p| {
             let mut st = p.borrow_mut();
             if st.0 {
@@ -13906,19 +14038,54 @@ impl Host {
             // SAFETY: closed list and our graphics queue.
             unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list)]) };
         }
+        queued
     }
 
     fn take_pre_graphics(&self) -> Vec<Option<ID3D12CommandList>> {
         PRE_GRAPHICS.with(|p| std::mem::take(&mut p.borrow_mut().1))
     }
 
+    fn execute_or_queue_obj(&self, list: ID3D12CommandList) -> bool {
+        let queued = BM4_OBJ_PRE.with(|p| {
+            let mut st = p.borrow_mut();
+            if st.0 {
+                st.1.push(Some(list.clone()));
+                true
+            } else {
+                false
+            }
+        });
+        if !queued {
+            // SAFETY: closed list and our graphics queue.
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list)]) };
+        }
+        queued
+    }
+
+    fn take_bm4_obj_pre(&self) -> Vec<Option<ID3D12CommandList>> {
+        BM4_OBJ_PRE.with(|p| std::mem::take(&mut p.borrow_mut().1))
+    }
+
+    fn flush_bm4_obj_pre(&self) {
+        let queued = self.take_bm4_obj_pre();
+        if !queued.is_empty() {
+            crate::submitzones::host(|| {
+                // SAFETY: closed lists and our graphics queue.
+                unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&queued) };
+            });
+            self.card_sent(crate::queues::GRAPHICS);
+        }
+    }
+
     fn flush_pre_graphics(&self) {
+        self.flush_bm4_obj_pre();
         let queued = self.take_pre_graphics();
         if !queued.is_empty() {
             crate::submitzones::host(|| {
                 // SAFETY: closed lists and our graphics queue.
                 unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&queued) };
             });
+            self.card_sent(crate::queues::GRAPHICS);
         }
     }
 
@@ -14153,6 +14320,12 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
+    /// The device removal sentinel (u64::MAX) is not a completed flight.
+    pub(crate) fn completed_fence(&self, queue: usize) -> u64 {
+        // SAFETY: the host owns both queue fences for its lifetime.
+        unsafe { self.fences[queue].GetCompletedValue() }
+    }
+
     pub(crate) fn execute_late(
         &self,
         lists: Vec<crate::list::Detached>,
@@ -14258,7 +14431,7 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -14266,7 +14439,7 @@ impl Host {
         if most {
             // Until there are fewer, not until there are none.
             let bm4_start = bm4_submit::gate_start();
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < late_most());
             bm4_submit::gate_end(bm4_start,true);
         } else {
             LINE_MOVED.notify_one();
@@ -14548,6 +14721,26 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
+        // BM4-W5: optionally keep PRE_GRAPHICS active from object_send through title submit
+        // so object_send, mips_send, texture_drain, and small_send fly in the same
+        // ExecuteCommandLists call as the title lists (object_send stays BEFORE layouts_submitted!).
+        let _coalesce_early = (late
+            && queue == crate::queues::GRAPHICS
+            && coalesce_sends()
+            && bm4_coalesce_tex_sends())
+        .then(|| {
+            PRE_GRAPHICS.with(|p| p.borrow_mut().0 = true);
+            PreGraphicsGuard(self)
+        });
+        // BM4-W6: isolated object_send-only coalescing (does NOT enable PRE_GRAPHICS
+        // for small_send, card_before, mips_send, or texture_drain).
+        let _bm4_obj_guard = (late
+            && queue == crate::queues::GRAPHICS
+            && bm4_coalesce_obj_only())
+        .then(|| {
+            BM4_OBJ_PRE.with(|p| p.borrow_mut().0 = true);
+            Bm4ObjPreGuard(self)
+        });
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
@@ -14850,7 +15043,11 @@ impl Host {
         crate::shadow::object_check_sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
-        let _coalesce = (late && queue == crate::queues::GRAPHICS && coalesce_sends()).then(|| {
+        let _coalesce = (_coalesce_early.is_none()
+            && late
+            && queue == crate::queues::GRAPHICS
+            && coalesce_sends())
+        .then(|| {
             PRE_GRAPHICS.with(|p| p.borrow_mut().0 = true);
             PreGraphicsGuard(self)
         });
@@ -14887,7 +15084,9 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        if _coalesce.is_some() && !self.has_flights(crate::queues::COMPUTE, 0) {
+        if (_coalesce.is_some() || _coalesce_early.is_some())
+            && !self.has_flights(crate::queues::COMPUTE, 0)
+        {
             let mut pre = self.take_pre_graphics();
             if !pre.is_empty() {
                 let shift = pre.len();
@@ -14903,7 +15102,25 @@ impl Host {
             self.flush_pre_graphics();
             self.sends_signal(&mut submitted, late);
         }
+        if _bm4_obj_guard.is_some() {
+            if !self.has_flights(crate::queues::COMPUTE, 0) {
+                let mut obj_pre = self.take_bm4_obj_pre();
+                if !obj_pre.is_empty() {
+                    let shift = obj_pre.len();
+                    obj_pre.extend(lists);
+                    lists = obj_pre;
+                    for end in &mut ends {
+                        *end += shift;
+                    }
+                    scopes.shift(shift);
+                }
+            } else {
+                self.flush_bm4_obj_pre();
+            }
+        }
+        drop(_bm4_obj_guard);
         drop(_coalesce);
+        drop(_coalesce_early);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -19500,6 +19717,7 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            crate::query::bm4_visibility::report();
             crate::cardzones::report();
             crate::mesh_rest::line(line_frames.max(1.0));
             crate::shadow::memory_line();
@@ -25660,5 +25878,170 @@ mod alone_in_process {
         }
         // One test run: a name that matches none passes with 0.
         assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+    }
+}
+
+static BM4_TEX_SEND_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+fn bm4_tex_send_report(frames: f64) {
+    if !crate::texevents::bm4_tex_stream_track() || frames <= 0.0 {
+        return;
+    }
+    let [mips_us, take_us, drain_us, due_us, linger_us, premade, drain_made] =
+        BM4_TEX_SEND_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let (stolen, waited, mips_worker_made) = crate::texevents::bm4_tex_stream_take_stats();
+    let total_us = mips_us + take_us + drain_us + due_us + linger_us;
+    if total_us > 0 || premade + drain_made + stolen + waited + mips_worker_made > 0 {
+        tracing::info!(
+            "BM4 tex_send frames={frames:.0} opt={} mips_ms={:.3} take_ms={:.3} drain_ms={:.3} due_ms={:.3} linger_ms={:.3} premade={premade} drain_made={drain_made} worker_made={mips_worker_made} stolen={stolen} waited={waited}",
+            crate::texevents::bm4_tex_stream_opt(),
+            (mips_us as f64 / 1000.0) / frames,
+            (take_us as f64 / 1000.0) / frames,
+            (drain_us as f64 / 1000.0) / frames,
+            (due_us as f64 / 1000.0) / frames,
+            (linger_us as f64 / 1000.0) / frames,
+        );
+    }
+}
+
+static BM4_COALESCE_TEX_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+thread_local! {
+    static BM4_OBJ_PRE: std::cell::RefCell<(bool, Vec<Option<ID3D12CommandList>>)> =
+        const { std::cell::RefCell::new((false, Vec::new())) };
+}
+
+struct Bm4ObjPreGuard<'a>(&'a Host);
+
+impl Drop for Bm4ObjPreGuard<'_> {
+    fn drop(&mut self) {
+        BM4_OBJ_PRE.with(|p| p.borrow_mut().0 = false);
+        self.0.flush_bm4_obj_pre();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bm4TexCoalesceMode {
+    Off,
+    LegacyAll,
+    ObjOnly,
+}
+
+fn parse_bm4_coalesce_tex_mode(raw: Option<&str>, is_b580: bool) -> Bm4TexCoalesceMode {
+    if !is_b580 {
+        return Bm4TexCoalesceMode::Off;
+    }
+    let Some(s) = raw.map(str::trim) else {
+        return Bm4TexCoalesceMode::Off;
+    };
+    if s.eq_ignore_ascii_case("obj") {
+        Bm4TexCoalesceMode::ObjOnly
+    } else if s == "1" || s.eq_ignore_ascii_case("on") {
+        Bm4TexCoalesceMode::LegacyAll
+    } else {
+        Bm4TexCoalesceMode::Off
+    }
+}
+
+fn bm4_coalesce_tex_mode() -> Bm4TexCoalesceMode {
+    static MODE: OnceLock<Bm4TexCoalesceMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let is_b580 = is_intel() && host_device_id() == 0xe20b;
+        let mode = parse_bm4_coalesce_tex_mode(
+            std::env::var("AKITO_BM4_COALESCE_TEX_SENDS").ok().as_deref(),
+            is_b580,
+        );
+        if mode != Bm4TexCoalesceMode::Off {
+            tracing::info!(?mode, "BM4 coalesce_tex active on Intel Arc B580 (AKITO_BM4_COALESCE_TEX_SENDS)");
+        }
+        mode
+    })
+}
+
+#[inline]
+fn bm4_coalesce_tex_sends() -> bool {
+    bm4_coalesce_tex_mode() == Bm4TexCoalesceMode::LegacyAll
+}
+
+#[inline]
+fn bm4_coalesce_obj_only() -> bool {
+    bm4_coalesce_tex_mode() == Bm4TexCoalesceMode::ObjOnly
+}
+
+fn bm4_coalesce_tex_report(frames: f64) {
+    if bm4_coalesce_tex_mode() == Bm4TexCoalesceMode::Off || frames <= 0.0 {
+        return;
+    }
+    let [obj_q, mips_q, drain_q, direct] =
+        BM4_COALESCE_TEX_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if obj_q + mips_q + drain_q + direct > 0 {
+        tracing::info!(
+            "BM4 coalesce_tex frames={frames:.0} obj_q={obj_q} mips_q={mips_q} drain_q={drain_q} direct={direct}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bm4_wave5_host_tests {
+    #[test]
+    fn pre_graphics_early_guard_fifo_and_fallback() {
+        super::PRE_GRAPHICS.with(|p| {
+            let mut st = p.borrow_mut();
+            st.0 = false;
+            st.1.clear();
+        });
+        // Outside guard: should report not coalescing
+        assert!(!super::coalescing_graphics());
+        // Inside guard: enables queuing in FIFO order
+        super::PRE_GRAPHICS.with(|p| p.borrow_mut().0 = true);
+        assert!(super::coalescing_graphics());
+        super::PRE_GRAPHICS.with(|p| {
+            let mut st = p.borrow_mut();
+            st.1.push(None);
+            assert_eq!(st.1.len(), 1);
+            st.1.clear();
+            st.0 = false;
+        });
+        assert!(!super::coalescing_graphics());
+    }
+}
+
+#[cfg(test)]
+mod bm4_wave6_host_tests {
+    use super::{Bm4TexCoalesceMode, parse_bm4_coalesce_tex_mode};
+    #[test]
+    fn coalesce_tex_mode_parses_obj_legacy_and_off() {
+        assert_eq!(parse_bm4_coalesce_tex_mode(None, true), Bm4TexCoalesceMode::Off);
+        assert_eq!(parse_bm4_coalesce_tex_mode(Some(""), true), Bm4TexCoalesceMode::Off);
+        assert_eq!(parse_bm4_coalesce_tex_mode(Some("0"), true), Bm4TexCoalesceMode::Off);
+        assert_eq!(parse_bm4_coalesce_tex_mode(Some("off"), true), Bm4TexCoalesceMode::Off);
+        assert_eq!(parse_bm4_coalesce_tex_mode(Some("1"), true), Bm4TexCoalesceMode::LegacyAll);
+        assert_eq!(parse_bm4_coalesce_tex_mode(Some("on"), true), Bm4TexCoalesceMode::LegacyAll);
+        assert_eq!(parse_bm4_coalesce_tex_mode(Some("obj"), true), Bm4TexCoalesceMode::ObjOnly);
+        assert_eq!(parse_bm4_coalesce_tex_mode(Some(" OBJ "), true), Bm4TexCoalesceMode::ObjOnly);
+        // Non-B580 always Off
+        assert_eq!(parse_bm4_coalesce_tex_mode(Some("obj"), false), Bm4TexCoalesceMode::Off);
+        assert_eq!(parse_bm4_coalesce_tex_mode(Some("1"), false), Bm4TexCoalesceMode::Off);
+    }
+
+    #[test]
+    fn bm4_obj_pre_queue_is_isolated_from_pre_graphics() {
+        super::PRE_GRAPHICS.with(|p| {
+            let mut st = p.borrow_mut();
+            st.0 = false;
+            st.1.clear();
+        });
+        super::BM4_OBJ_PRE.with(|p| {
+            let mut st = p.borrow_mut();
+            st.0 = true;
+            st.1.push(None);
+        });
+        assert!(!super::coalescing_graphics());
+        super::BM4_OBJ_PRE.with(|p| {
+            let mut st = p.borrow_mut();
+            assert_eq!(st.1.len(), 1);
+            st.1.clear();
+            st.0 = false;
+        });
     }
 }

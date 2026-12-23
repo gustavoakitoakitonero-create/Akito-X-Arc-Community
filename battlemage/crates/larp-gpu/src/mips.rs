@@ -1564,6 +1564,11 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        if crate::texevents::bm4_tex_stream_opt() && hosted.made().is_none() {
+            if hosted.texture(crate::texevents::Maker::Thread).is_some() {
+                crate::texevents::bm4_tex_stream_note_worker_made();
+            }
+        }
         d.upload = Some(Op::Upload {
             into: hosted.clone(),
             buffer,

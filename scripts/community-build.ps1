@@ -3,9 +3,9 @@
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 if (!(Test-Path -LiteralPath 'battlemage/apps/larp/Cargo.toml')) { throw 'Run in the repository root.' }
-$env:VODKA_BUILD_ID='akitox-arc-v0.7.0'
-$env:LARP_BUILD='Akito-X-ARC-0.7.0'
-$env:LARP_COMMIT='v0.7.0'
+$env:VODKA_BUILD_ID='akitox-arc-v0.7.1'
+$env:LARP_BUILD='Akito-X-ARC-0.7.1'
+$env:LARP_COMMIT='v0.7.1'
 $env:LARP_DXC_JOBS='2'
 $env:CARGO_BUILD_JOBS='7'
 $env:RAYON_NUM_THREADS='7'
@@ -27,7 +27,7 @@ try {
     pnpm run build
 } finally { Pop-Location }
 ./scripts/community-package.ps1 -Prepare
-$dir = Join-Path (Get-Location).Path 'out/Akito-X-ARC-0.7.0-win64'
+$dir = Join-Path (Get-Location).Path 'out/Akito-X-ARC-0.7.1-win64'
 $env:ARC_PACKAGE_ROOT = $dir
 $env:ARC_QA_LABEL = 'Battlemage Edition'
 $env:ARC_BM_MANIFEST = $null

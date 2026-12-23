@@ -236,8 +236,21 @@ fn bm4_counters(request: Option<&str>) -> &'static str {
 fn apply_bm4(command: &mut Command, request: Option<&str>) {
     command
         .env("AKITO_BM4_DESCRIPTORS", bm4_counters(request))
-        .env("AKITO_BM4_PREP", "reuse")
-        .env("AKITO_BM4_PACK", "hybrid");
+        .env("AKITO_BM4_PREP", "relay")
+        .env("AKITO_BM4_LATE_MOST", "768")
+        .env("AKITO_BM4_CUT_REFS", "shared")
+        .env("LARP_QUEUE_COALESCE", "1")
+        .env("AKITO_BM4_COALESCE_MAX", "256")
+        .env("AKITO_BM4_PIECES_IN_PLACE", "1")
+        .env("AKITO_BM4_TEX_STREAM_OPT", "1")
+        .env("AKITO_BM4_VIEW_CACHE_HOST_KEY", "1")
+        .env("AKITO_BM4_SKIP_TITLE_CLWB", "1")
+        .env("AKITO_BM4_SKIP_YIELD", "1")
+        .env("AKITO_BM4_PARALLEL", "combined")
+        .env("AKITO_BM4_COALESCE_TEX_SENDS", "obj")
+        .env("LARP_HEAP_DIRECT", "1")
+        .env("LARP_OBJECT_DIRECT", "1")
+        .env("AKITO_BM4_SENDPREP_MIN", "off");
 }
 
 #[cfg(test)]
@@ -261,10 +274,15 @@ fn bm4_individual_counter_requests_only_change_the_map() {
         let env: Values = cmd.get_envs()
             .filter_map(|(key, val)| Some((key.to_str()?.into(), val?.to_str()?.into())))
             .collect();
-        assert_eq!(env.len(), 3);
+        assert_eq!(env.len(), 16);
         assert_eq!(env["AKITO_BM4_DESCRIPTORS"], expected);
-        assert_eq!(env["AKITO_BM4_PREP"], "reuse");
-        assert_eq!(env["AKITO_BM4_PACK"], "hybrid");
+        assert_eq!(env["AKITO_BM4_PREP"], "relay");
+        assert_eq!(env["AKITO_BM4_LATE_MOST"], "768");
+        assert_eq!(env["AKITO_BM4_COALESCE_TEX_SENDS"], "obj");
+        assert_eq!(env["LARP_HEAP_DIRECT"], "1");
+        assert_eq!(env["LARP_OBJECT_DIRECT"], "1");
+        assert_eq!(env["AKITO_BM4_SENDPREP_MIN"], "off");
+        assert!(!env.contains_key("AKITO_BM4_PACK"));
     }
 }
 
@@ -277,10 +295,14 @@ fn bm4_profile_is_pinned_b580_only_and_reversible() {
     let mut cmd = Command::new("unused");
     apply_bm4(&mut cmd, None);
     let keys: Values = cmd.get_envs().filter_map(|(k,v)|Some((k.to_str()?.into(),v?.to_str()?.into()))).collect();
-    assert_eq!(keys.len(), 3);
+    assert_eq!(keys.len(), 16);
     assert_eq!(keys["AKITO_BM4_DESCRIPTORS"],"fine");
-    assert_eq!(keys["AKITO_BM4_PREP"],"reuse");
-    assert_eq!(keys["AKITO_BM4_PACK"],"hybrid");
+    assert_eq!(keys["AKITO_BM4_PREP"],"relay");
+    assert_eq!(keys["AKITO_BM4_COALESCE_TEX_SENDS"],"obj");
+    assert_eq!(keys["LARP_HEAP_DIRECT"],"1");
+    assert_eq!(keys["LARP_OBJECT_DIRECT"],"1");
+    assert_eq!(keys["AKITO_BM4_SENDPREP_MIN"],"off");
+    assert!(!keys.contains_key("AKITO_BM4_PACK"));
 }
 
 #[cfg(test)]
@@ -652,7 +674,15 @@ mod integration_tests {
             assert_eq!(vars["AKITO_BM4_DESCRIPTORS"], bm4_counters(request.as_deref()));
             assert!(!vars.contains_key("AKITO_BM4_TEST_COUNTERS"));
             assert!(!warm_vars.contains_key("AKITO_BM4_TEST_COUNTERS"));
-            for key in ["AKITO_BM4_DESCRIPTORS", "AKITO_BM4_PREP", "AKITO_BM4_PACK"] {
+            for key in [
+                "AKITO_BM4_DESCRIPTORS",
+                "AKITO_BM4_PREP",
+                "AKITO_BM4_LATE_MOST",
+                "AKITO_BM4_COALESCE_TEX_SENDS",
+                "LARP_HEAP_DIRECT",
+                "LARP_OBJECT_DIRECT",
+                "AKITO_BM4_SENDPREP_MIN",
+            ] {
                 assert_eq!(vars[key],warm_vars[key]);
             }
             assert!(!vars.contains_key("LARP_INPUT_SCRIPT") && !vars.contains_key("AKITO_BM4_FRAMES"));

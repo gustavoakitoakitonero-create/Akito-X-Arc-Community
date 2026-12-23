@@ -46,6 +46,7 @@ fn copy_engine_bits_for(value: Option<&std::ffi::OsStr>, is_native_intel: bool) 
         Some("back") => COPY_ENGINE_BACK,
         Some("all") => COPY_ENGINE_MIPS | COPY_ENGINE_BACK,
         Some("early") => COPY_ENGINE_MIPS | COPY_ENGINE_EARLY,
+        Some("full") => COPY_ENGINE_MIPS | COPY_ENGINE_EARLY | COPY_ENGINE_BACK,
         Some("mips") | Some("1") | Some("on") => COPY_ENGINE_MIPS,
         _ if is_native_intel => COPY_ENGINE_MIPS | COPY_ENGINE_EARLY,
         _ => 0,
@@ -222,6 +223,10 @@ mod tests {
         assert_eq!(
             copy_engine_bits_for(Some(OsStr::new("early")), false),
             COPY_ENGINE_MIPS | COPY_ENGINE_EARLY
+        );
+        assert_eq!(
+            copy_engine_bits_for(Some(OsStr::new("full")), false),
+            COPY_ENGINE_MIPS | COPY_ENGINE_EARLY | COPY_ENGINE_BACK
         );
     }
 }

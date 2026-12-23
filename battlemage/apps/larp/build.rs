@@ -164,6 +164,16 @@ fn gather_include(path: &Path) -> Option<&'static str> {
 /// non-Intel DXIL outputs remain byte-identical and non-Intel hosts keep the translation.
 fn intel_only(path: &Path) -> bool {
     gather_include(path).is_some()
+        || matches!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some(
+                "eae3498e6553afa8.compute.hlsl"
+                    | "34fb51b8a0312e82.compute.hlsl"
+                    | "2dc364df5d3278b8.compute.hlsl"
+                    | "940c2635dc1312f4.compute.hlsl"
+                    | "f0c91b4d2578f5bf.compute.hlsl"
+            )
+        )
 }
 
 /// The compiler: a file's path wherever one can be told, so that it is

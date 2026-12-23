@@ -176,24 +176,43 @@ impl Marks {
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
 /// mark. Then the function.
+fn bm4_skip_title_clwb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("AKITO_BM4_SKIP_TITLE_CLWB").as_deref() == Ok("1");
+        if on {
+            tracing::info!("BM4 skip title clwb active (AKITO_BM4_SKIP_TITLE_CLWB=1, VODKA 34f5be75)");
+        }
+        on
+    })
+}
+
+const fn bm4_writeback_result(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
+}
+
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
         return original(address, len);
     }
-    if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
+    let Some((t, image)) = TABLE.get() else {
+        return original(address, len);
+    };
+    if len > 0 {
+        heapfeed::written(address, len, Event::WriteBack);
+    }
+    let f = &t.frame_heaps;
+    for (i, &heap) in f.written_back.iter().enumerate() {
+        // SAFETY: the title's global, eight bytes per heap.
+        let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+        if base != 0 && base == address {
+            MARKS.job_wrote(i, base, address + len);
         }
-        let f = &t.frame_heaps;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
-            }
-        }
+    }
+    if bm4_skip_title_clwb() && heapfeed::on() {
+        return bm4_writeback_result(address, len);
     }
     original(address, len)
 }
@@ -1570,4 +1589,17 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod bm4_clwb_tests {
+    use super::bm4_writeback_result;
+
+    #[test]
+    fn writeback_result_matches_lea_wrapping() {
+        assert_eq!(bm4_writeback_result(0x2_4000_0000, 0x1000), 0x2_4000_0fff);
+        assert_eq!(bm4_writeback_result(0x2_4000_0040, 0), 0x2_4000_003f);
+        assert_eq!(bm4_writeback_result(0, 0), u64::MAX);
+        assert_eq!(bm4_writeback_result(usize::MAX, 2), 0);
+    }
 }
