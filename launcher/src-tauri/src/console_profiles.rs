@@ -397,7 +397,7 @@ mod tests {
         let ini = settings::path(&cfg.paths.data_dir);
         settings::save(&cfg.paths.data_dir, &catalog(Profile::S).unwrap().picture).unwrap();
         let old = fs::read(&ini).unwrap();
-        fs::create_dir(d.join("launcher-config.json")).unwrap();
+        fs::create_dir(d.join("launcher-config-0.8.0.json")).unwrap();
         assert!(switch(d, cfg, Profile::Pro, false).is_err());
         assert_eq!(fs::read(&ini).unwrap(), old);
     }

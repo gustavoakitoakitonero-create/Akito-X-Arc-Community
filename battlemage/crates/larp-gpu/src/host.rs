@@ -4095,7 +4095,7 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "Akito X ARC BM2: Battlemage Unified renderer {}", build_name());
+        tracing::info!(build = build_name(), "Akito X ARC 0.8.0 — Battlemage Edition: Battlemage Unified renderer {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -4623,6 +4623,7 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    pub(crate) after_full_barrier: std::sync::atomic::AtomicBool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -10695,6 +10696,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                after_full_barrier: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -10937,13 +10939,14 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
+            if let Some((mut queued, _buffer)) = heap {
+                for q in queued.drain(..) {
                     if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
                         retired_up.push(q.buffer);
                     }
                 }
+                crate::heapfeed::give_back(queued);
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
@@ -15963,6 +15966,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.after_full_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -19319,8 +19323,6 @@ struct Meter {
     /// ([`bind_spares_line`]).
     #[cfg(feature = "diagnostics")]
     bind_spares_at_line: BindSpareStats,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
     plots: Plots,
 }
 
@@ -19338,7 +19340,6 @@ impl Meter {
             intervals: Vec::new(),
             #[cfg(feature = "diagnostics")]
             bind_spares_at_line: bind_spare_totals(),
-            caption: None,
             plots: Plots::new(),
         }
     }
@@ -19741,17 +19742,8 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | Akito X ARC · BM2 {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let text = "Akito X ARC";
+        let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -24768,6 +24760,7 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            after_full_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
@@ -25596,6 +25589,7 @@ mod list7_tests {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            after_full_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),

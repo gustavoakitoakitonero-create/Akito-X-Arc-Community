@@ -230,3 +230,84 @@ mod tests {
         );
     }
 }
+
+
+/// Opt-in boolean parser: only `1`/`on`/`true`/`yes` enable; unset/0/off/unknown stay off.
+fn bm4_opt_in_bool(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(larp_core::switch::unquoted)
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Opt-in draw/descriptor bind fast paths (`LARP_OPT_DRAW_BIND`, default off, #216).
+#[inline]
+pub(crate) fn opt_draw_bind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bm4_opt_in_bool(std::env::var_os("LARP_OPT_DRAW_BIND").as_deref());
+        tracing::info!(on, "W18 perf: draw/descriptor bind fast paths (LARP_OPT_DRAW_BIND)");
+        on
+    })
+}
+
+/// Opt-in HIGHEST priority for title recording threads (`LARP_OPT_RECORD_PRIORITY`, default off, #6004).
+pub(crate) fn opt_record_priority() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
+        tracing::info!(mode, "W18 perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
+        mode
+    })
+}
+
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    match larp_core::switch::word_in("LARP_OPT_RECORD_PRIORITY", value, &["0", "off", "1", "on"]) {
+        Some("1" | "on") => 1,
+        _ => 0,
+    }
+}
+
+/// Opt-in BarrierX pure-read skip after full barrier (`AKITO_BM4_BARRIER_SKIP`, default off, #211).
+#[inline]
+pub(crate) fn opt_barrier_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bm4_opt_in_bool(std::env::var_os("AKITO_BM4_BARRIER_SKIP").as_deref());
+        tracing::info!(on, "W18 perf: BarrierX pure-read elision after FULL (AKITO_BM4_BARRIER_SKIP)");
+        on
+    })
+}
+
+/// Opt-in drained heapfeed queue reuse (`AKITO_BM4_FEED_REUSE`, default off, 6cc916f88).
+#[inline]
+pub(crate) fn opt_feed_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bm4_opt_in_bool(std::env::var_os("AKITO_BM4_FEED_REUSE").as_deref());
+        tracing::info!(on, "W18 perf: drained heapfeed queue SPARE reuse (AKITO_BM4_FEED_REUSE)");
+        on
+    })
+}
+
+#[cfg(test)]
+mod bm4_w18_flag_tests {
+    use super::{bm4_opt_in_bool, record_priority_mode};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn w18_flags_default_off_and_opt_in() {
+        assert!(!bm4_opt_in_bool(None));
+        for off in ["", " ", "0", "off", "false", "no", "garbage", "2"] {
+            assert!(!bm4_opt_in_bool(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "yes", "\"1\""] {
+            assert!(bm4_opt_in_bool(Some(OsStr::new(on))), "{on:?}");
+        }
+        assert_eq!(record_priority_mode(None), 0);
+        assert_eq!(record_priority_mode(Some(OsStr::new("0"))), 0);
+        assert_eq!(record_priority_mode(Some(OsStr::new("off"))), 0);
+        assert_eq!(record_priority_mode(Some(OsStr::new("1"))), 1);
+        assert_eq!(record_priority_mode(Some(OsStr::new(" on "))), 1);
+    }
+}

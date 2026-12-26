@@ -1559,7 +1559,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
-    let made = make_upload(want)?;
+    let made = make_upload(want);
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -1567,7 +1567,10 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare) = match q.cut(len, made) {
+        Ok(pair) => pair,
+        Err(_) => return None,
+    };
     let r = then(q, cut);
     drop(g);
     drop(spare);

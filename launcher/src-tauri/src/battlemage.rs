@@ -233,11 +233,76 @@ fn bm4_counters(request: Option<&str>) -> &'static str {
     }
 }
 
+// Adaptive worker scaling across CPU topologies (Intel Core / Core Ultra & AMD Ryzen):
+// - 8C/16T (validated i7-10700K + B580 sweet spot): defer=6, preload=6
+// - Lower-core CPUs (4C/4T, 6C/6T, 4C/8T, 6C/12T): scaled down to prevent oversubscription
+// - High-core CPUs (10C/20T..16C/32T+): defer capped at 8 (upstream lock contention cap), preload at 6
+fn host_logical_cpus() -> usize {
+    std::thread::available_parallelism().map_or(8, |n| n.get())
+}
+
+fn defer_threads(cpus: usize) -> usize {
+    match cpus {
+        0..=2 => 1,
+        3..=4 => 2,
+        5..=6 => 3,
+        7..=8 => 4,
+        9..=12 => 5,
+        13..=16 => 6,
+        _ => 8,
+    }
+}
+
+fn preload_threads(cpus: usize) -> usize {
+    (cpus / 2).clamp(2, 6)
+}
+
+// Verified Series S B580 rendering options, shared by warm and play.
+const W11: &[(&str, &str)] = &[
+    ("LARP_COPY_MEMO", "1"),
+    ("LARP_PIPELINE_WAIT_MS", "8"),
+    ("LARP_PIPELINE_MAX_SKIPS", "16"),
+    ("LARP_DSTORAGE_BARRIER_PRIO", "1"),
+    ("LARP_DSTORAGE_SHIELD", "1"),
+    ("LARP_LIST_CUT", "192"),
+    ("VODKA_SCOPED_BARRIERS", "0"),
+    ("LARP_PACK_COPIES", "0"),
+    ("AKITO_BM4_PACK", "hybrid"),
+    ("AKITO_BM4_MESH_HISTORY", "1"),
+    ("AKITO_BM4_ADMIT", "prepared"),
+    ("AKITO_BM4_MESH_WEIGHT", "shadow"),
+    ("AKITO_BM4_BATCH_POOL", "expand"),
+    ("AKITO_BM4_NATIVE_BUFFERS", "3"),
+    ("AKITO_BM4_XMEM", "prune"),
+    ("AKITO_BM4_TRANSITIONS", "adjacent"),
+    ("AKITO_BM4_SPILL", "empty"),
+    ("AKITO_BM4_DESC_WAIT", "yield4"),
+    ("AKITO_BM4_B580_SCATTER", "wide32"),
+    ("AKITO_BM4_VIDEO_UPLOAD", "1"),
+    ("AKITO_BM4_SCATTER_PLAN", "linear"),
+    ("AKITO_BM4_INDIRECT_WARM", "bounded"),
+    ("AKITO_BM4_DESCRIPTOR_WALK", "views"),
+    ("AKITO_BM4_OPENING_LISTS", "128"),
+    ("AKITO_BM4_SHARPEN_WARM", "hdr")
+];
+// Verified W18B + W21 CPU/D3D12 submission & deferred command-list options (B580 DX12).
+const W21: &[(&str, &str)] = &[
+    ("LARP_OPT_RECORD_PRIORITY", "1"),
+    ("LARP_OPT_DRAW_BIND", "1"),
+    ("AKITO_BM4_FEED_REUSE", "1"),
+    ("LARP_DEFER_LISTS", "1")
+];
+const QUIET: &[(&str, &str)] = &[
+    ("LARP_SESSION_WATCH", "0"),
+    ("LARP_D3D12_DEBUG", "0"),
+    ("LARP_D3D12_GBV", "0"),
+    ("LARP_D3D12_DRED", "0")
+];
 fn apply_bm4(command: &mut Command, request: Option<&str>) {
     command
         .env("AKITO_BM4_DESCRIPTORS", bm4_counters(request))
         .env("AKITO_BM4_PREP", "relay")
-        .env("AKITO_BM4_LATE_MOST", "768")
+        .env("AKITO_BM4_LATE_MOST", "1024")
         .env("AKITO_BM4_CUT_REFS", "shared")
         .env("LARP_QUEUE_COALESCE", "1")
         .env("AKITO_BM4_COALESCE_MAX", "256")
@@ -277,7 +342,7 @@ fn bm4_individual_counter_requests_only_change_the_map() {
         assert_eq!(env.len(), 16);
         assert_eq!(env["AKITO_BM4_DESCRIPTORS"], expected);
         assert_eq!(env["AKITO_BM4_PREP"], "relay");
-        assert_eq!(env["AKITO_BM4_LATE_MOST"], "768");
+        assert_eq!(env["AKITO_BM4_LATE_MOST"], "1024");
         assert_eq!(env["AKITO_BM4_COALESCE_TEX_SENDS"], "obj");
         assert_eq!(env["LARP_HEAP_DIRECT"], "1");
         assert_eq!(env["LARP_OBJECT_DIRECT"], "1");
@@ -547,7 +612,7 @@ pub fn native(cfg: &Config, root: &Path, kind: process::Kind) -> Result<Command>
     let rollback = std::env::var("AKITO_BM4_DISABLE").as_deref() == Ok("1");
     let selected = choose_bm4(BM4.is_some(), b580, rollback);
     // Runtime downloads live next to the launcher. Use a single verified
-    // engine in both modes. Only the B580 receives the three BM4 switches.
+    // engine in both modes. B580 receives BM4 + W21 (and W11 in Series S) with CPU-adaptive workers.
     let bin = engine.parent().context("Raiz BM4 ausente")?.to_owned();
     let exe = "AkitoXArcBM4.exe";
     let pin = BM4.context("Núcleo Battlemage ausente")?;
@@ -566,14 +631,23 @@ pub fn native(cfg: &Config, root: &Path, kind: process::Kind) -> Result<Command>
             || key_str.starts_with("VKD3D_")
             || key_str.starts_with("DXVK_")
             || key_str.starts_with("AKITO_BM4_")
+            || key_str.starts_with("AKITO_W11_")
+            || key_str.starts_with("VODKA_")
             || key_str == "AKITO_BM_READ_ONLY"
         {
             child.env_remove(key);
         }
     }
+    child.envs(QUIET.iter().copied());
     if selected {
-        let request = std::env::var("AKITO_BM4_TEST_COUNTERS").ok();
-        apply_bm4(&mut child, request.as_deref());
+        let cpus = host_logical_cpus();
+        apply_bm4(&mut child, None);
+        child.envs(W21.iter().copied());
+        child.env("AKITO_BM4_DEFER_THREADS", defer_threads(cpus).to_string());
+        if launch.console == "series-s" && !launch.console_pro {
+            child.envs(W11.iter().copied());
+            child.env("LARP_PRELOAD_THREADS", preload_threads(cpus).to_string());
+        }
     }
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
@@ -670,8 +744,29 @@ mod integration_tests {
         let expected = engine_dir(&root).unwrap().parent().unwrap().join("AkitoXArcBM4.exe");
         if is_bm4 {
             let warm_vars = env(&warm);
-            let request = std::env::var("AKITO_BM4_TEST_COUNTERS").ok();
-            assert_eq!(vars["AKITO_BM4_DESCRIPTORS"], bm4_counters(request.as_deref()));
+            let cpus = host_logical_cpus();
+            assert_eq!(vars["AKITO_BM4_DESCRIPTORS"], "fine");
+            assert_eq!(vars["AKITO_BM4_LATE_MOST"], "1024");
+            assert_eq!(vars["AKITO_BM4_DEFER_THREADS"], defer_threads(cpus).to_string());
+            assert_eq!(warm_vars["AKITO_BM4_DEFER_THREADS"], defer_threads(cpus).to_string());
+            assert_eq!(vars["LARP_PRELOAD_THREADS"], preload_threads(cpus).to_string());
+            assert_eq!(warm_vars["LARP_PRELOAD_THREADS"], preload_threads(cpus).to_string());
+            for &(key, value) in W11.iter().chain(W21).chain(QUIET) {
+                assert_eq!(vars[key], value);
+                assert_eq!(warm_vars[key], value);
+            }
+            for key in [
+                "AKITO_BM4_SUBMIT_TIMES", "AKITO_BM4_MESH_PSO", "AKITO_BM4_OCCLUSION",
+                "AKITO_BM4_FRAMES", "AKITO_BM4_SHADER_TIMES", "AKITO_BM4_BARRIER_SKIP",
+                "AKITO_BM4_DEFER_PRIORITY", "AKITO_BM4_DEFER_SUBMIT_PRIO",
+                "LARP_CARD_TIMES", "LARP_CAPTURE", "LARP_INPUT_SCRIPT", "LARP_PERF_OVERLAY",
+                "LARP_WARM_MANIFEST", "LARP_ONE_QUEUE", "LARP_COPY_ON_GRAPHICS",
+                "LARP_LIST_CUT_UNCAPPED", "LARP_SCOPED_RT_BARRIERS", "LARP_BARRIER_COMPILER",
+                "LARP_RT_FAST_TRACE", "LARP_TAKEN_DIRECT", "LARP_TEXTURE_AT_CACHE",
+                "LARP_DENORMALS", "LARP_BENCH_ROUTE", "LARP_BENCH_OUT", "LARP_BENCH_SHOTS",
+            ] {
+                assert!(!vars.contains_key(key) && !warm_vars.contains_key(key), "{key}");
+            }
             assert!(!vars.contains_key("AKITO_BM4_TEST_COUNTERS"));
             assert!(!warm_vars.contains_key("AKITO_BM4_TEST_COUNTERS"));
             for key in [
@@ -690,6 +785,11 @@ mod integration_tests {
             assert!(!vars.keys().any(|k| k.starts_with("AKITO_BM4_")));
         }
         assert!(proof["env"]["LARP_CACHE_DIR"].is_string());
+        assert_eq!(vars.get("LARP_LIST_CUT").map(String::as_str), is_bm4.then_some("192"));
+        assert_eq!(vars.get("LARP_DEFER_LISTS").map(String::as_str), is_bm4.then_some("1"));
+        if let Some(path) = std::env::var_os("ARC_080_PROOF") {
+            std::fs::write(path, serde_json::to_vec_pretty(&proof).unwrap()).unwrap();
+        }
         assert_eq!(play.get_program(),expected.as_os_str());
         assert_eq!(play.get_program(), warm.get_program());
         assert_eq!(warm.get_args().collect::<Vec<_>>(), ["warm"]);
@@ -724,7 +824,7 @@ mod integration_tests {
             "LARP_UPSCALER_SCALE",
             "LARP_LAZY_PIPELINES",
             "LARP_NO_LIVE_QUADS",
-            "LARP_LIST_CUT",
+            "LARP_LIST_CUT_UNCAPPED",
             "LARP_RT",
             "LARP_ASYNC_COMPUTE",
             "LARP_FRAME_GENERATION",
@@ -739,5 +839,28 @@ mod integration_tests {
         cfg.launch.graphics_api = "vulkan".into();
         assert!(!use_native(&cfg, Kind::Play));
         assert!(!use_native(&cfg, Kind::Shaders));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w21_cpu_scaling_covers_all_common_processors() {
+    for (cpus, exp_defer, exp_preload) in [
+        (1, 1, 2),
+        (2, 1, 2),
+        (4, 2, 2),
+        (6, 3, 3),
+        (8, 4, 4),
+        (10, 5, 5),
+        (12, 5, 6),
+        (14, 6, 6),
+        (16, 6, 6),
+        (20, 8, 6),
+        (24, 8, 6),
+        (32, 8, 6),
+        (64, 8, 6),
+    ] {
+        assert_eq!(defer_threads(cpus), exp_defer, "defer cpus={cpus}");
+        assert_eq!(preload_threads(cpus), exp_preload, "preload cpus={cpus}");
     }
 }

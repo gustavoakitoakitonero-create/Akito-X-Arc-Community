@@ -118,5 +118,20 @@
 .quick-pair:has(.bm3-selector) { max-width: 100%; }
 
 .bm3-time { display: grid; gap: 5px; padding-top: 7px; border-top: 1px solid var(--border); }
+
+.arc-lang-toggle {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+  margin-bottom: 8px;
+}
+.arc-lang-toggle .btn {
+  justify-content: center; padding: 4px 6px;
+  font-size: 11px; font-weight: 700; letter-spacing: .04em;
+}
+.arc-lang-toggle .btn[aria-pressed="true"] {
+  background: var(--accent); border-color: var(--accent); color: var(--accent-fg);
+}
+@media(max-width: 820px) {
+  .arc-lang-toggle { grid-template-columns: 1fr; }
+}
 .bm3-time small { font-size: 11px; line-height: 1.35; color: var(--fg-muted); }
 .bm3-time .bm3-warning { color: var(--warning, #f5bc73); }

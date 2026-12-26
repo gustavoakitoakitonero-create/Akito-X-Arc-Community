@@ -136,6 +136,8 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// With `LARP_DEFER_LISTS=1`, of a title's list: its calls written down ([`thin`]).
+    thin: thin::Front,
     /// Work units recorded into the current host list since its open or last
     /// length cut (`LARP_LIST_CUT`).
     cut_units: u32,
@@ -311,6 +313,7 @@ fn with_state_raw<R>(
     mark_used: bool,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
+    let this = thin::for_external(this);
     let list = host_list(this)?;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -379,6 +382,13 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 
 /// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let host = host_for_barriers(thin::for_external(this))?;
+    host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
+    Some(host)
+}
+
+/// Only BarrierX can observe the previous command's full-barrier adjacency.
+fn host_for_barriers<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -434,6 +444,10 @@ pub(crate) fn with_recording_units<R>(
     if this.is_null() {
         return None;
     }
+    let this = thin::for_external(this);
+    if this.is_null() {
+        return None;
+    }
     // SAFETY: the title passes a command list, ours or not: an object whose first field is
     // its function table.
     let table = unsafe { this.cast::<*const ()>().read() };
@@ -447,6 +461,7 @@ pub(crate) fn with_recording_units<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
     host.leave_mesh();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     state.mark_used();
@@ -456,6 +471,24 @@ pub(crate) fn with_recording_units<R>(
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
 /// hooked call of the title records in the middle of the list (`crate::rt`).
+/// The `D3D12_COMMAND_LIST_TYPE` of a title list (including deferred thin front lists).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn kind_of(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a command list, ours or not.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    if table != LIST_FUNCTIONS.0.as_ptr().cast()
+        && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast()
+        && !thin::is_front(this)
+    {
+        return None;
+    }
+    // SAFETY: one of our lists, by its table.
+    Some(unsafe { (*this.cast::<List>()).kind })
+}
+
 pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
@@ -1702,11 +1735,32 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
-    let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
+    if thin::on() {
+        let mut list = boxed(kind, pipeline, Made::Front);
+        list.thin.begin(kind, pipeline);
+        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    }
+    object::hand_out(LIST, boxed(kind, pipeline, Made::Title), iid, &LIST_IIDS, out)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Made {
+    Title,
+    Front,
+    Back,
+}
+
+fn back_list_boxed(kind: u32) -> Box<List> {
+    boxed(kind, std::ptr::null(), Made::Back)
+}
+
+fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
+    Box::new(List {
+        object: match (crate::device::newer(), made == Made::Front) {
+            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false) => Object::new(&LIST_FUNCTIONS),
+            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+            (false, true) => Object::new(&THIN_FUNCTIONS),
         },
         kind,
         put: [0; 5],
@@ -1716,16 +1770,20 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(mut list) => {
-                list.mark_title();
-                Some(list)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "command lists: no host command list");
-                None
-            }
-        }),
+        host: match made {
+            Made::Title => crate::host::host().and_then(|h| match h.new_list() {
+                Ok(mut list) => {
+                    list.mark_title();
+                    Some(list)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "command lists: no host command list");
+                    None
+                }
+            }),
+            Made::Front => None,
+            Made::Back => spare_list(),
+        },
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
@@ -1737,10 +1795,10 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
+        thin: thin::Front::default(),
         cut_units: 0,
         work: std::sync::atomic::AtomicU8::new(0),
-    });
-    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+    })
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1787,7 +1845,17 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    title_records();
+    reset_list(this, pipeline);
+    S_OK
+}
+
+fn title_records() {
     larp_tracy::title_thread_name("title: records lists");
+    recording_priority();
+}
+
+fn reset_list(this: This, pipeline: This) {
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
@@ -1820,7 +1888,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
     });
     drop(evicted);
-    S_OK
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -3738,7 +3805,7 @@ mod state {
     /// use it. Diagnostics: the bind is counted, and with
     /// `LARP_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
-    fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
+    pub(super) fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
         #[cfg(feature = "diagnostics")]
         {
@@ -4208,14 +4275,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count == 0 {
         return;
     }
-    let Some(direct) = host_list(this).map(crate::barriers::direct_list) else { return };
+    let Some(h0) = host_for_barriers(this) else { return };
+    let direct = crate::barriers::direct_list(h0);
+    let after_full = h0.after_full_barrier.load(std::sync::atomic::Ordering::Relaxed);
     let mut isolate = false;
-    let _orders = crate::barriers::title_groups_on(direct, count, groups, |read| {
+    let _orders = crate::barriers::title_groups_on_covered(direct, count, groups, after_full, |read| {
         if list_cut() > 0 {
             let intel = crate::host::is_intel();
             let commands = if intel {
                 // leave_mesh may bind a root signature, PSO and optional fence.
-                let mesh = host_list(this).is_some_and(|l| l.mesh_pipeline() != 0);
+                let mesh = host_for_barriers(this).is_some_and(|l| l.mesh_pipeline() != 0);
                 read.host_commands().saturating_add(if mesh { 3 } else { 0 })
             } else {
                 1
@@ -4230,7 +4299,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 maybe_cut(this, units);
             }
         }
-        let list = host_list(this).expect("cut retains or replaces the recording list");
+        let list = host_for_barriers(this).expect("cut retains or replaces the recording list");
         list.leave_mesh();
         list
     });
@@ -4328,6 +4397,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 
 /// [`defer_write`] into host list `list`.
 fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, bytes: usize) {
+    list.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
     // At a piece's address (`crate::pieces`): not memory; refused (counted).
     if crate::pieces::holds(address, bytes as u64) {
         crate::pieces::refused(crate::pieces::Refused::ListWrite, address, bytes as u64);
@@ -4365,6 +4435,10 @@ fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
 fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: bool) {
     crate::pix::log_marker("list", &marker);
     if !forward || this.is_null() {
+        return;
+    }
+    let this = thin::for_external(this);
+    if this.is_null() {
         return;
     }
     // SAFETY: `this` is non-null and points to one of our live `List`s.
@@ -4581,6 +4655,38 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+
+mod thin;
+
+pub(crate) fn thin_on() -> bool {
+    thin::on()
+}
+
+pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
+    thin::submitted(lists)
+}
+
+pub fn thin_drain() -> Option<impl Sized> {
+    thin::drain()
+}
+
+pub(crate) fn table_reading(i: u32) -> Result<Option<impl Sized>, thin::LetGo> {
+    thin::reading(i)
+}
+
+pub(crate) fn tables_rewriting() -> bool {
+    thin::rewriting()
+}
+
+pub(crate) fn table_writing(i: u32) {
+    thin::table_writing(i);
+}
+
+pub(crate) fn submitted_as(this: This) -> This {
+    if thin::on() { thin::submitted_as(this) } else { this }
+}
 
 #[cfg(test)]
 mod wait_tests;
@@ -4624,6 +4730,7 @@ mod copy_bracket_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            thin: super::thin::Front::default(),
             cut_units: 0,
             work: std::sync::atomic::AtomicU8::new(0),
         })
@@ -4961,6 +5068,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            thin: super::thin::Front::default(),
             cut_units: 0,
             work: std::sync::atomic::AtomicU8::new(0),
         })
@@ -5819,6 +5927,7 @@ mod list_cut_tests {
                 worked: std::sync::atomic::AtomicBool::new(false),
                 syncs: std::sync::atomic::AtomicU32::new(0),
                 open_events: std::sync::Mutex::new(OpenEvents::default()),
+                thin: super::thin::Front::default(),
                 cut_units: 0,
                 work: std::sync::atomic::AtomicU8::new(0),
             })
@@ -5987,6 +6096,7 @@ mod list_cut_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            thin: super::thin::Front::default(),
             cut_units: 0,
             work: std::sync::atomic::AtomicU8::new(0),
         });
@@ -6189,4 +6299,37 @@ mod list_cut_tests {
             Some(INTEL_REPLAY_OVERHEAD)
         );
     }
+}
+
+/// Opt-in HIGHEST priority for title recording threads (LarpCity #6004 / 79a3a4670).
+fn recording_priority() {
+    if crate::perf_flags::opt_record_priority() == 0 {
+        return;
+    }
+    use std::cell::Cell;
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
+        THREAD_PRIORITY_HIGHEST,
+    };
+    thread_local! {
+        static CHECKED: Cell<bool> = const { Cell::new(false) };
+    }
+    CHECKED.with(|done| {
+        if done.replace(true) {
+            return;
+        }
+        // SAFETY: pseudo-handle of this recording thread.
+        unsafe {
+            let thread = GetCurrentThread();
+            let now = GetThreadPriority(thread);
+            let raised = now < THREAD_PRIORITY_HIGHEST.0
+                && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+            tracing::info!(
+                thread = GetCurrentThreadId(),
+                priority = now,
+                "W18 recording threads: thread that records title lists {}",
+                if raised { "raised to HIGHEST" } else { "left as it is" },
+            );
+        }
+    });
 }

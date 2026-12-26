@@ -218,11 +218,40 @@ impl Config {
     }
 
     pub fn load(base: &Path) -> Result<Self> {
-        let path = base.join("launcher-config.json");
-        match fs::read(&path) {
+        let path = base.join("launcher-config-0.8.0.json");
+        let fallback = if !path.exists() {
+            let prev_072 = base.join("launcher-config-0.7.2.json");
+            let prev_071 = base.join("launcher-config.json");
+            if prev_072.is_file() {
+                Some(prev_072)
+            } else if prev_071.is_file() {
+                Some(prev_071)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let previous = fallback.is_some();
+        let source = fallback.unwrap_or_else(|| path.clone());
+        match fs::read(&source) {
             Ok(bytes) => {
                 let mut config: Self = serde_json::from_slice(&bytes)
                     .with_context(|| format!("Reading {}", path.display()))?;
+                if previous {
+                    // Only the launcher preference changes. A new settings file
+                    // is persisted via the regular save command, never over 0.7.2 or 0.7.1.
+                    config.launch.perf_overlay = false;
+                    if config.paths.larp_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("AkitoXArcCore.exe"))
+                        && let Ok(app) = env::current_exe()
+                        && let Some(root) = app.parent()
+                    {
+                        let sibling = root.join("AkitoXArcCore.exe");
+                        if sibling.is_file() && crate::qa::verify(&sibling).is_ok() {
+                            config.paths.larp_exe = sibling;
+                        }
+                    }
+                }
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
@@ -248,7 +277,7 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
-                if dirty {
+                if dirty && !previous {
                     let _ = config.save(base);
                 }
                 Ok(config)
@@ -262,7 +291,7 @@ impl Config {
         self.validate()?;
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
-        settings::atomic_write(&base.join("launcher-config.json"), &bytes)
+        settings::atomic_write(&base.join("launcher-config-0.8.0.json"), &bytes)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -557,13 +586,13 @@ mod tests {
     fn respects_explicit_rt_off_for_next_play() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
-            dir.path().join("launcher-config.json"),
+            dir.path().join("launcher-config-0.8.0.json"),
             r#"{"launch": {"rt": "off"}}"#,
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.launch.rt, "off");
-        fs::write(dir.path().join("launcher-config.json"), r#"{"launch":{"rt":"unknown"}}"#).unwrap();
+        fs::write(dir.path().join("launcher-config-0.8.0.json"), r#"{"launch":{"rt":"unknown"}}"#).unwrap();
         assert_eq!(Config::load(dir.path()).unwrap().launch.rt, "hardware");
     }
 
@@ -657,4 +686,50 @@ mod tests {
             "#333333"
         );
     }
+}
+
+#[test]
+fn local_080_import_is_read_only_and_supports_clean_071_and_072() {
+    // 1. Clean install: no prior configs, defaults valid with no dev paths.
+    let clean = tempfile::tempdir().unwrap();
+    let fresh = Config::load(clean.path()).unwrap();
+    assert_eq!(fresh.launch.console, "series-s");
+    assert_eq!(fresh.launch.graphics_api, "dx12");
+    assert_eq!(fresh.launch.rt, "hardware");
+    assert!(!fresh.launch.async_compute);
+    assert!(!fresh.launch.perf_overlay);
+
+    // 2. Read-only upgrade from 0.7.1 (launcher-config.json).
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let old71 = base.join("launcher-config.json");
+    let mut cfg71 = Config::initial(base);
+    cfg71.launch.perf_overlay = true;
+    cfg71.paths.data_dir = base.join("saves-71");
+    cfg71.paths.cache_dir = base.join("cache-71");
+    let bytes71 = serde_json::to_vec(&cfg71).unwrap();
+    std::fs::write(&old71, &bytes71).unwrap();
+    let loaded71 = Config::load(base).unwrap();
+    assert_eq!(loaded71.paths.cache_dir, cfg71.paths.cache_dir);
+    assert_eq!(loaded71.paths.data_dir, cfg71.paths.data_dir);
+    assert!(!loaded71.launch.perf_overlay);
+    assert!(!base.join("launcher-config-0.8.0.json").exists());
+
+    // 3. Read-only upgrade prefers 0.7.2 over 0.7.1 and leaves both untouched.
+    let old72 = base.join("launcher-config-0.7.2.json");
+    let mut cfg72 = Config::initial(base);
+    cfg72.launch.perf_overlay = true;
+    cfg72.paths.data_dir = base.join("saves-72");
+    cfg72.paths.cache_dir = base.join("cache-72");
+    let bytes72 = serde_json::to_vec(&cfg72).unwrap();
+    std::fs::write(&old72, &bytes72).unwrap();
+    let loaded72 = Config::load(base).unwrap();
+    assert_eq!(loaded72.paths.cache_dir, cfg72.paths.cache_dir);
+    assert_eq!(loaded72.paths.data_dir, cfg72.paths.data_dir);
+    assert!(!loaded72.launch.perf_overlay);
+    assert!(!base.join("launcher-config-0.8.0.json").exists());
+    loaded72.save(base).unwrap();
+    assert!(base.join("launcher-config-0.8.0.json").is_file());
+    assert_eq!(std::fs::read(&old71).unwrap(), bytes71);
+    assert_eq!(std::fs::read(&old72).unwrap(), bytes72);
 }

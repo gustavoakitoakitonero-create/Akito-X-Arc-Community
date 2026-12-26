@@ -379,20 +379,38 @@ pub(crate) fn behind_on(
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &hop_to);
-        crate::barriers::record_textures(list, &to);
-        if engine_copy {
-            let stay: Vec<_> = kept
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !eligible[*i])
-                .map(|(_, entry)| entry.clone())
-                .collect();
-            buffers::record(list, &stay);
+        if crate::barriers::scoped_barriers() {
+            let base: &ID3D12GraphicsCommandList = list;
+            crate::barriers::around_copyback(list, &to, &from, readbacks::sources(&buffer_copies), || {
+                if engine_copy {
+                    let stay: Vec<_> = kept
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !eligible[*i])
+                        .map(|(_, entry)| entry.clone())
+                        .collect();
+                    buffers::record(base, &stay);
+                } else {
+                    buffers::record(base, &kept);
+                }
+                readbacks::record_copies(base, &buffer_copies);
+            });
         } else {
-            buffers::record(list, &kept);
+            crate::barriers::record_textures(list, &to);
+            if engine_copy {
+                let stay: Vec<_> = kept
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !eligible[*i])
+                    .map(|(_, entry)| entry.clone())
+                    .collect();
+                buffers::record(list, &stay);
+            } else {
+                buffers::record(list, &kept);
+            }
+            crate::barriers::record_textures(list, &from);
+            readbacks::record(list, &buffer_copies);
         }
-        crate::barriers::record_textures(list, &from);
-        readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {
         if let Some(copy) = copy {

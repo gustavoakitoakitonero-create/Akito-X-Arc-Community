@@ -1677,6 +1677,8 @@ pub(crate) fn let_go_idle() {
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
+            drop(map);
+            CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.strong_count() > 0);
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());

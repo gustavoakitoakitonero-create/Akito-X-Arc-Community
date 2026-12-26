@@ -1,20 +1,19 @@
-# Akito X ARC 0.7.1 · Battlemage Edition
+# Akito X ARC 0.8.0 — Battlemage Edition
 
-Windows x64 launcher for Intel Arc. A GPU hang is possible on experimental profiles. Keep the Windows timeout and driver protections enabled.
+## Português · Início Rápido
 
-## Install or update
+1. Extraia o pacote completo em uma pasta própria com permissão de escrita, fora da pasta do jogo. Mantenha os três executáveis, as pastas de shaders (`dx12/` e `shader-replace/`) e as licenças juntos.
+2. Abra **AkitoX-Arc.exe**. Em **Configurações**, aponte sua instalação autorizada do jogo e confira as pastas de dados, saves e cache.
+3. Em **Componentes**, verifique ou instale DirectX 12 Agility SDK, SDL3 e Intel XeSS Super Resolution (FSR também está disponível).
+4. Para a **Intel Arc B580**, selecione **Padrão B580 · Series S**, DirectX 12, `1920 × 1080`, **XeSS Equilibrado**, **RT por hardware**, **Async Compute desligado** e **Geração de Quadros desligada**.
+5. Conclua a preparação de shaders e clique em **Jogar**. O ajuste de threads da tradução diferida (`LARP_DEFER_LISTS`) e do pré-carregamento adapta-se automaticamente ao processador do PC.
+6. As preferências da `0.8.0` são gravadas em `launcher-config-0.8.0.json` sem alterar arquivos de versões anteriores (`0.7.2` ou `0.7.1`). Seus saves e o cache `bm2-dx12` continuam preservados. Use os botões **PT-BR / EN** na barra lateral (ou **Configurações → Aparência e idioma**) para alternar o idioma do launcher em 1 clique.
 
-1. Download `Akito-X-ARC-0.7.1-win64.zip` and `SHA256SUMS.txt` from the [public release](https://github.com/gustavoakitoakitonero-create/Akito-X-Arc-Community/releases/tag/v0.7.1). Compare the ZIP entry with `Get-FileHash -Algorithm SHA256 .\Akito-X-ARC-0.7.1-win64.zip`. Stop if the hashes differ.
-2. Extract the full ZIP to a fresh writable folder outside the game and source trees. Leave your saves and existing data in place. Keep all three programs and both shader folders together.
-3. Open **AkitoX-Arc.exe**. In Settings select your own authorized installation. Check the data and cache folders before playing. The earlier QA profile is separate. Existing Community settings take precedence on upgrades.
-4. Open **Runtimes** and install missing components from their publishers. Check DirectX 12 Agility, SDL3 and XeSS Super Resolution. The launcher also offers FSR. Internet access and the individual runtime terms apply. No vendor DLLs are included.
-5. Select **B580 default · S**, 1920 × 1080, hardware RT, XeSS Balanced, FG and async compute off. Complete shader preparation. The first load can take longer. Keep the local cache for later launches.
-6. Run **Play**. Compare the bridge, trees and moving objects. If the driver hangs, stop the test. Report the GPU, driver, resolution, scene, settings, duration and symptoms. Omit personal information and game data.
+## English · Quick Start
 
-## Instalação ou atualização
-
-Compare o SHA-256 do ZIP com a linha correspondente em `SHA256SUMS.txt`. Extraia tudo em uma pasta nova com permissão de escrita, fora do jogo. Abra **AkitoX-Arc.exe**, indique sua própria instalação autorizada e confira as pastas de dados e cache. Em **Componentes**, instale as dependências necessárias diretamente dos fornecedores. Selecione **Padrão B580 · S**, 1080p, XeSS Equilibrado, RT por hardware e FG desligado. Aguarde os shaders e clique em **Jogar**. O perfil de teste privado fica separado. Preserve os seus saves.
-
-Series X and PS5 Pro use heavier graphics settings. PS5 Pro uses Series X as a base. Boat physics can become unstable or slow at low FPS. The Vulkan backend remains experimental. No native PlayStation or PSSR implementation is included.
-
-[Source and build instructions](https://github.com/gustavoakitoakitonero-create/Akito-X-Arc-Community) · [Discord](https://discord.gg/sGXFsScgjz) · [Fluxer](https://fluxer.gg/MAJWu49z)
+1. Extract the entire package into a writable folder outside the game directory. Keep all three executables, both shader folders (`dx12/` and `shader-replace/`), and all license files together.
+2. Open **AkitoX-Arc.exe**. Use the **PT-BR / EN** quick buttons in the left sidebar (or **Settings → Appearance & Language**) to switch the launcher to English at any time. In **Settings**, point to your authorized game installation and verify your data, save, and cache paths.
+3. In **Runtimes**, verify or install DirectX 12 Agility SDK, SDL3, and Intel XeSS Super Resolution (FSR is also available).
+4. For **Intel Arc B580**, select **B580 Default · Series S**, DirectX 12, `1920 × 1080`, **XeSS Balanced**, **Hardware RT**, **Async Compute Off**, and **Frame Generation Off**.
+5. Complete shader preparation and click **Play**. Deferred command-list translation workers (`LARP_DEFER_LISTS`) and shader preload threads automatically scale to your host CPU.
+6. Preferences for `0.8.0` are stored in `launcher-config-0.8.0.json` without modifying earlier `0.7.2` or `0.7.1` settings. Existing saves and `bm2-dx12` caches remain compatible.

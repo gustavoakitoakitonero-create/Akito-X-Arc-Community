@@ -354,12 +354,65 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    release_dynamic_batch(&[(heap, first, n)]);
+}
+
+/// Gives back a batch of dynamic slot ranges under a single `SHADER_HEAPS` read
+/// lock when `LARP_OPT_DRAW_BIND=1`, retiring displaced COM resources strictly
+/// after dropping `SHADER_HEAPS` (LarpCity #216 / caa7d2850).
+pub(crate) fn release_dynamic_batch(slots: &[(usize, u32, u32)]) {
+    if slots.is_empty() {
+        return;
+    }
+    let release = |ranges: &[(usize, u32, u32)]| {
+        release_dynamic_ranges(
+            ranges,
+            |heap| heap.host.get()?.as_ref(),
+            host::HostHeap::release_collecting,
+            crate::host::retire,
+        );
+    };
+    if crate::perf_flags::opt_draw_bind() {
+        release(slots);
+    } else {
+        for range in slots {
+            release(std::slice::from_ref(range));
+        }
+    }
+}
+
+/// Keep the last host lookup only while the registry pins its heap.
+fn release_dynamic_ranges<H, T>(
+    slots: &[(usize, u32, u32)],
+    mut resolve: impl FnMut(&Heap) -> Option<&H>,
+    mut collect: impl FnMut(&H, u32, u32, &mut Vec<T>),
+    mut retire: impl FnMut(T),
+) {
+    let mut retired = Vec::new();
     {
-        host.release(first, n);
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut cached: Option<(usize, Option<&H>)> = None;
+        for &(heap, first, n) in slots {
+            let host = match cached {
+                Some((h, host)) if h == heap => host,
+                _ => {
+                    let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                        // SAFETY: Heap::drop needs the write lock to unregister this heap.
+                        resolve(unsafe { &*(heap as *const Heap) })
+                    } else {
+                        None
+                    };
+                    cached = Some((heap, found));
+                    found
+                }
+            };
+            if let Some(host) = host {
+                collect(host, first, n, &mut retired);
+            }
+        }
+    }
+    for old in retired {
+        retire(old);
     }
 }
 
@@ -1273,6 +1326,7 @@ fn write_record(handle: u64, view: View) -> bool {
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+    crate::tablefill::will_write(handle, 1);
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
@@ -1729,6 +1783,7 @@ fn event_record(handle: u64, view: View) {
     let carried = stage::carry(&host, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::tablefill::will_write(handle, 1);
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
@@ -1828,6 +1883,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
+        if kind == VIEWS_KIND {
+            crate::tablefill::will_write(dst, len);
+        }
         let layout = crate::host::bm4_lab::layout();
         // SAFETY: same title descriptor slots as the scalar path. Keep the
         // original per-slot publication even for consecutive addresses.
@@ -1866,36 +1924,32 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let step = u64::from(step);
+    let mut di = 0usize;
+    let mut to = 0u64;
+    let mut room = 0u32;
+    for si in 0..src_ranges as usize {
+        // SAFETY: the title passes `src_ranges` starts and sizes (or null sizes).
+        let (mut from, mut left) = unsafe {
+            (*src_starts.add(si), if src_sizes.is_null() { 1 } else { *src_sizes.add(si) })
+        };
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if di >= dst_ranges as usize {
+                    return;
+                }
+                // SAFETY: the title passes `dst_ranges` starts and sizes (or null sizes).
+                (to, room) = unsafe {
+                    (*dst_starts.add(di), if dst_sizes.is_null() { 1 } else { *dst_sizes.add(di) })
+                };
+                di += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);
-            let bytes = u64::from(n) * u64::from(step);
+            let bytes = u64::from(n) * step;
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
     }
@@ -2085,5 +2139,58 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod bm4_wave8_descriptor_tests {
+    use super::{VIEWS_KIND, copy, increment};
+
+    #[test]
+    fn copy_streams_uneven_zero_and_null_sized_ranges_without_alloc() {
+        let step = u64::from(increment(VIEWS_KIND).unwrap());
+        let src: [[u8; 32]; 6] = std::array::from_fn(|i| [i as u8 + 1; 32]);
+        let mut dst = [[0u8; 32]; 6];
+        let src_base = src.as_ptr() as u64;
+        let dst_base = dst.as_mut_ptr() as u64;
+
+        let src_starts = [src_base, src_base + 5 * step, src_base + 3 * step];
+        let src_sizes = [3u32, 0, 2];
+        let dst_starts = [dst_base, dst_base + 5 * step, dst_base + step, dst_base + 4 * step];
+        let dst_sizes = [1u32, 0, 3, 2];
+        copy(
+            std::ptr::null(),
+            dst_starts.len() as u32,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            src_starts.len() as u32,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            VIEWS_KIND,
+        );
+        assert_eq!(dst[0], [1; 32]);
+        assert_eq!(dst[1], [2; 32]);
+        assert_eq!(dst[2], [3; 32]);
+        assert_eq!(dst[3], [4; 32]);
+        assert_eq!(dst[4], [5; 32]);
+        assert_eq!(dst[5], [0; 32]);
+
+        let mut dst2 = [[0u8; 32]; 3];
+        let dst2_base = dst2.as_mut_ptr() as u64;
+        let single_src = [src_base + 5 * step, src_base + 2 * step, src_base];
+        let single_dst = [dst2_base + step, dst2_base];
+        copy(
+            std::ptr::null(),
+            single_dst.len() as u32,
+            single_dst.as_ptr(),
+            std::ptr::null(),
+            single_src.len() as u32,
+            single_src.as_ptr(),
+            std::ptr::null(),
+            VIEWS_KIND,
+        );
+        assert_eq!(dst2[0], [3; 32]);
+        assert_eq!(dst2[1], [6; 32]);
+        assert_eq!(dst2[2], [0; 32]);
     }
 }

@@ -105,13 +105,9 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         config.paths.larp_exe = exe.with_file_name("AkitoXArcCore.exe");
     }
     Bootstrap {
-        app_version: if battlemage::integrated() {
-            env!("CARGO_PKG_VERSION").into()
-        } else {
-            format!("{} · {} · {}", env!("CARGO_PKG_VERSION"), qa::LABEL, qa::experiment_label())
-        },
+        app_version: format!("{} — {}", env!("CARGO_PKG_VERSION"), qa::LABEL),
         config,
-        config_path: state.base.join("launcher-config.json"),
+        config_path: state.base.join("launcher-config-0.8.0.json"),
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         battlemage: battlemage::paired(),
@@ -366,7 +362,7 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
 static BUILD_ID: &str = concat!("AKITO-X-ARC-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 fn initialize_public(base: &std::path::Path) -> anyhow::Result<()> {
-    if !base.join("launcher-config.json").exists() {
+    if !base.join("launcher-config-0.8.0.json").exists() && !base.join("launcher-config-0.7.2.json").exists() && !base.join("launcher-config.json").exists() {
         let mut initial = Config::initial(base);
         let preset: serde_json::Value = serde_json::from_str(include_str!("../../src/battlemage.json"))?;
         initial.launch = serde_json::from_value(preset["launch"].clone())?;

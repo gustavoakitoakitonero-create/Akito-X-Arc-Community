@@ -259,6 +259,41 @@ pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
 }
 
+fn write_end(dst: u64, len: u64) -> Option<u64> {
+    if len == 0 {
+        None
+    } else {
+        dst.checked_add(len)
+    }
+}
+
+/// The device is about to write the view descriptors `[dst, dst + len)`
+/// (bytes): in a rewrite of a global table, each persistent table they meet is
+/// kept from draws until the rewrite ends (`LARP_DEFER_LISTS`).
+pub(crate) fn will_write(dst: u64, len: u64) {
+    let Some(end) = write_end(dst, len) else {
+        return;
+    };
+    if !crate::list::tables_rewriting() {
+        return;
+    }
+    let Some(p) = persistent() else {
+        return;
+    };
+    if end <= p.low || dst >= p.high {
+        return;
+    }
+    let from = p
+        .tables
+        .partition_point(|t| t.start <= dst)
+        .saturating_sub(1);
+    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
+        if t.end > dst {
+            crate::list::table_writing(t.index);
+        }
+    }
+}
+
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
 pub(crate) fn written(dst: u64, len: u64) {
@@ -485,4 +520,16 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod bm4_w21_tablefill_tests {
+    use super::write_end;
+
+    #[test]
+    fn write_end_rejects_empty_and_overflow_ranges() {
+        assert_eq!(write_end(0x1000, 0), None);
+        assert_eq!(write_end(u64::MAX - 3, 8), None);
+        assert_eq!(write_end(0x1000, 0x100), Some(0x1100));
+    }
 }

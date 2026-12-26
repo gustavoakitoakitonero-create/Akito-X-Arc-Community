@@ -1006,9 +1006,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
     }
 }
 
@@ -1039,9 +1037,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
@@ -1152,6 +1149,8 @@ struct Built {
     /// How many of `entries` are [`OWED`], and which, a bit by the entry's
     /// slot of the table.
     owed: u32,
+    has_lasts: u8,
+    has_dups: bool,
     owing: Vec<u64>,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
@@ -1239,6 +1238,10 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
     }
 }
 
+const HAS_COUNTS: u8 = 1;
+const HAS_OPENING: u8 = 2;
+const HAS_DUP_OWED: u8 = 4;
+
 impl Built {
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
@@ -1246,6 +1249,8 @@ impl Built {
         self.made = false;
         self.prior = false;
         self.owed = 0;
+        self.has_lasts = 0;
+        self.has_dups = false;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -2827,9 +2832,7 @@ impl State {
             input_copies,
             recycled_clean,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(dynamic);
         *hud_radar_group = 0;
         *pipeline = 0;
         *heaps = [0; 2];
@@ -3147,13 +3150,17 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle));
+    }
+
+    pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -6198,13 +6205,36 @@ impl State {
             use crate::descriptor::host::drawstat;
             drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
         };
-        // (The plan's entries read through tables.)
+        let roots = self.roots_ref(compute);
+        let mut cached_sampler: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
         for u in used {
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                 continue;
             };
-            if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
-                self.table_entry(list, u, compute);
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let resolved = if let Some((heap, host)) = cached_sampler
+                && let Some(index) = heap.index(handle)
+            {
+                Some((host, index))
+            } else if let Some(heap) = self.heap_of(table)
+                && heap.samplers()
+                && let Some(host) = heap.host()
+            {
+                if std::ptr::from_ref(heap) as usize == self.heaps[1] {
+                    cached_sampler = Some((heap, host));
+                }
+                heap.index(handle).map(|index| (host, index))
+            } else {
+                None
+            };
+            let Some((host, index)) = resolved else {
+                continue;
+            };
+            if index >= host.count() {
+                continue;
+            }
+            if let Some(view) = host.mirror(index, handle, true) {
+                readable(list, u.kind, &view, None);
             }
         }
     }
@@ -6330,6 +6360,13 @@ impl State {
                 .get(usize::from(slot))
                 .filter(|s| s.table == table)
                 .map_or(Described::None, |s| s.described);
+            let _table = match described {
+                Described::Persistent(i) => match crate::list::table_reading(i) {
+                    Ok(reading) => reading,
+                    Err(_) => return None,
+                },
+                _ => None,
+            };
             let at = match described {
                 Described::None => {
                     once!(
@@ -6634,6 +6671,7 @@ impl State {
                 built.words.resize(count.max(1) as usize, host.title_null());
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
+                built.has_dups = false;
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
             }
@@ -6703,7 +6741,7 @@ impl State {
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
-                built.at[k as usize] = i as u16 + 1;
+                built.set_slot_index(k as usize, i, from_before);
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
             }
@@ -6776,14 +6814,7 @@ impl State {
             if opened {
                 tablefill::add(N::Opened, 1);
             }
-            for e in &mut built.entries {
-                match Lasts::of(*e) {
-                    Lasts::Counts if emptied => *e |= OWED,
-                    Lasts::Opening if opened => *e |= OWED,
-                    _ => {}
-                }
-            }
-            built.owe();
+            built.invalidate_counts(emptied, opened, crate::perf_flags::opt_draw_bind());
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
@@ -6795,6 +6826,13 @@ impl State {
             }
             return Some(());
         }
+        if crate::perf_flags::opt_draw_bind() && !built.reads_owed(reads.bits, reads.picks) {
+            built.found.clear();
+            if stands {
+                tablefill::add(N::Found, 1);
+            }
+            return Some(());
+        }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
         let mut worked = 0;
@@ -6803,9 +6841,7 @@ impl State {
             let e = built.entries[i];
             worked += 1;
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
-                built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
-                built.owed -= 1;
-                built.owing[k as usize / 64] &= !(1 << (k % 64));
+                built.apply_resolved(k, lasts);
             }
         };
         for at in 0..built.owing.len().min(reads.bits.len()) {
@@ -8326,16 +8362,80 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
+    fn set_slot_index(&mut self, k: usize, i: usize, from_before: bool) {
+        if !from_before && self.at[k] != 0 {
+            self.has_dups = true;
+        }
+        self.at[k] = i as u16 + 1;
+    }
+
+    fn apply_resolved(&mut self, k: u32, lasts: Lasts) {
+        let i = usize::from(self.at[k as usize]) - 1;
+        let e = self.entries[i];
+        self.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+        self.owed -= 1;
+        self.owing[k as usize / 64] &= !(1 << (k % 64));
+        self.note_resolved_lasts(lasts);
+    }
+
+    fn note_resolved_lasts(&mut self, lasts: Lasts) {
+        match lasts {
+            Lasts::Counts => self.has_lasts |= HAS_COUNTS,
+            Lasts::Opening => self.has_lasts |= HAS_OPENING,
+            Lasts::List => {}
+        }
+    }
+
+    #[inline]
+    fn counts_stale(&self, emptied: bool, opened: bool) -> bool {
+        self.has_dups
+            || (self.has_lasts & HAS_DUP_OWED != 0)
+            || (emptied && self.has_lasts & HAS_COUNTS != 0)
+            || (opened && self.has_lasts & HAS_OPENING != 0)
+    }
+
+    fn invalidate_counts(&mut self, emptied: bool, opened: bool, fast: bool) -> bool {
+        if fast && !self.counts_stale(emptied, opened) {
+            return false;
+        }
+        for e in &mut self.entries {
+            match Lasts::of(*e) {
+                Lasts::Counts if emptied => *e |= OWED,
+                Lasts::Opening if opened => *e |= OWED,
+                _ => {}
+            }
+        }
+        self.owe();
+        true
+    }
+
+    #[inline]
+    fn reads_owed(&self, bits: &[u64], picks: &[u32]) -> bool {
+        (0..self.owing.len().min(bits.len())).any(|at| self.owing[at] & bits[at] != 0)
+            || picks.iter().any(|&k| self.owes(k))
+    }
+
+    /// Sets `owed`, `owing`, and `has_lasts` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+        self.has_lasts = 0;
         for &e in &self.entries {
             if e & OWED != 0 {
                 let k = (e & crate::tablefill::INDEX) as usize;
-                self.owing[k / 64] |= 1 << (k % 64);
+                let bit = 1u64 << (k % 64);
+                if self.owing[k / 64] & bit != 0 {
+                    self.has_lasts |= HAS_DUP_OWED;
+                }
+                self.owing[k / 64] |= bit;
                 self.owed += 1;
+            } else {
+                match Lasts::of(e) {
+                    Lasts::Counts => self.has_lasts |= HAS_COUNTS,
+                    Lasts::Opening => self.has_lasts |= HAS_OPENING,
+                    Lasts::List => {}
+                }
             }
         }
     }
@@ -9948,5 +10048,60 @@ mod bm4_view_cache_tests {
         assert_eq!(map.get(&k5), Some(&50));
         map.clear();
         assert!(map.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod bm4_w18_draw_bind_tests {
+    use super::{Built, LASTS_SHIFT, Lasts, OWED};
+
+    #[test]
+    fn built_invalidate_counts_and_reads_owed_parity() {
+        let make = || {
+            let mut b = Built {
+                words: vec![0; 8],
+                at: vec![1, 2, 3, 4, 5, 0, 0, 0],
+                entries: vec![
+                    0 | ((Lasts::List as u32) << LASTS_SHIFT),
+                    1 | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                    2 | OWED | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                    3 | ((Lasts::Opening as u32) << LASTS_SHIFT),
+                    4 | OWED | ((Lasts::Opening as u32) << LASTS_SHIFT),
+                ],
+                ..Default::default()
+            };
+            b.owe();
+            b
+        };
+        for resolved_counts in [false, true] {
+            for resolved_opening in [false, true] {
+                for emptied in [false, true] {
+                    for opened in [false, true] {
+                        let mut fast = make();
+                        let mut full = make();
+                        if !resolved_counts {
+                            fast.entries[1] |= OWED;
+                            full.entries[1] |= OWED;
+                        }
+                        if !resolved_opening {
+                            fast.entries[3] |= OWED;
+                            full.entries[3] |= OWED;
+                        }
+                        fast.owe();
+                        full.owe();
+                        let ran = fast.invalidate_counts(emptied, opened, true);
+                        full.invalidate_counts(emptied, opened, false);
+                        assert_eq!(fast.entries, full.entries);
+                        assert_eq!(fast.owed, full.owed);
+                        assert_eq!(fast.owing, full.owing);
+                        assert_eq!(ran, (emptied && resolved_counts) || (opened && resolved_opening));
+                    }
+                }
+            }
+        }
+        let b = make();
+        assert!(!b.reads_owed(&[1 << 0 | 1 << 1], &[3]));
+        assert!(b.reads_owed(&[1 << 2], &[]));
+        assert!(b.reads_owed(&[0], &[4]));
     }
 }

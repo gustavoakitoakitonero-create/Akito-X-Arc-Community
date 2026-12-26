@@ -3,7 +3,7 @@
 param([switch]$Prepare)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-$base = 'Akito-X-ARC-0.7.1-win64'
+$base = 'Akito-X-ARC-0.8.0-win64'
 $root = (Get-Location).Path
 $dir = Join-Path $root "out/$base"
 if (!(Test-Path -LiteralPath 'launcher/src-tauri/Cargo.lock')) { throw 'Run from the project root.' }
@@ -47,12 +47,12 @@ if ((Get-ArcDigest "$dir/AkitoXArcCore.exe") -ne $env:ARC_QA_CORE -or
     (Get-ArcDigest "$dir/BM2.json") -ne $env:ARC_BM2_MANIFEST -or
     (Get-ArcDigest "$dir/AkitoXArcBM4.exe") -ne $env:ARC_BM4_MANIFEST) {throw 'Rebuild with matching core hashes.'}
 Copy-Item -LiteralPath 'launcher/src-tauri/target/release/larp-launcher.exe' -Destination "$dir/AkitoX-Arc.exe"
-Copy-Item -LiteralPath 'LICENSE','START-HERE.md','CREDITS.md','target/THIRD-PARTY-NOTICES.txt' -Destination $dir
+Copy-Item -LiteralPath 'LICENSE','START-HERE.md','CREDITS.md','README.md','CHANGELOG.md','target/THIRD-PARTY-NOTICES.txt' -Destination $dir
 Copy-Item -LiteralPath 'battlemage/crates/larp-gpu/assets/fonts/OFL.txt' -Destination "$dir/FONT-LICENSE.txt"
 Copy-Item -LiteralPath 'battlemage/crates/larp-gpu/d3d12ma/LICENSE.txt' -Destination "$dir/D3D12MA-LICENSE.txt"
 Copy-Item -LiteralPath 'battlemage/crates/larp-gpu/src/nis/LICENSE.txt' -Destination "$dir/NIS-LICENSE.txt"
-$allowed = @('AkitoX-Arc.exe','AkitoXArcCore.exe','AkitoXArcBM4.exe','BM2.json','LICENSE','START-HERE.md','CREDITS.md','THIRD-PARTY-NOTICES.txt','FONT-LICENSE.txt','D3D12MA-LICENSE.txt','NIS-LICENSE.txt')
-[void][IO.Directory]::CreateDirectory((Join-Path $root 'out/v0.7.1'))
+$allowed = @('AkitoX-Arc.exe','AkitoXArcCore.exe','AkitoXArcBM4.exe','BM2.json','LICENSE','START-HERE.md','CREDITS.md','README.md','CHANGELOG.md','THIRD-PARTY-NOTICES.txt','FONT-LICENSE.txt','D3D12MA-LICENSE.txt','NIS-LICENSE.txt')
+[void][IO.Directory]::CreateDirectory((Join-Path $root 'out/v0.8.0'))
 $manifest = Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName | ForEach-Object {
     $name = [IO.Path]::GetRelativePath($dir,$_.FullName).Replace('\','/')
     if ($_.LinkType -or ($name -notin $allowed -and $name -notmatch '^(dx12/)?shader-replace/((intel|nvidia-od)/)?(heap-2097152/)?[0-9a-f]{16}\.[a-zA-Z0-9_-]+\.(dxil|views|interface)$')) {throw $name}
@@ -61,5 +61,5 @@ $manifest = Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullNam
 if ($manifest.Count -ne (591+$allowed.Count)) { throw 'Package inventory failed.' }
 $manifest | Set-Content -LiteralPath "$dir/FILES.sha256" -Encoding ascii
 [IO.Compression.ZipFile]::CreateFromDirectory($dir,"$dir.zip",[IO.Compression.CompressionLevel]::Optimal,$true)
-'{0}  {1}.zip' -f (Get-ArcDigest "$dir.zip"),$base | Set-Content -LiteralPath 'out/v0.7.1/SHA256SUMS.txt' -Encoding ascii
-Get-Content -LiteralPath 'out/v0.7.1/SHA256SUMS.txt'
+'{0}  {1}.zip' -f (Get-ArcDigest "$dir.zip"),$base | Set-Content -LiteralPath 'out/v0.8.0/SHA256SUMS.txt' -Encoding ascii
+Get-Content -LiteralPath 'out/v0.8.0/SHA256SUMS.txt'

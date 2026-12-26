@@ -1984,12 +1984,43 @@ fn take_queued_pieces<T>(
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
+
+const W18_QUEUE_ROOM: usize = 2048;
+const W18_QUEUE_KEPT: usize = 8 * W18_QUEUE_ROOM;
+
+struct W18Spare(Mutex<Vec<Queued>>);
+
+static W18_SPARE: W18Spare = W18Spare(Mutex::new(Vec::new()));
+
+impl W18Spare {
+    fn take(&self) -> Vec<Queued> {
+        let spare = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        if spare.capacity() == 0 { Vec::with_capacity(W18_QUEUE_ROOM) } else { spare }
+    }
+
+    fn give(&self, mut queue: Vec<Queued>) {
+        queue.clear();
+        if (W18_QUEUE_ROOM..=W18_QUEUE_KEPT).contains(&queue.capacity()) {
+            let mut spare = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(&mut *spare, &mut queue);
+        }
+    }
+}
+
+/// Returns a drained `Vec<Queued>` to `W18_SPARE` when `AKITO_BM4_FEED_REUSE=1`.
+pub(crate) fn give_back(queue: Vec<Queued>) {
+    if crate::perf_flags::opt_feed_reuse() {
+        W18_SPARE.give(queue);
+    }
+}
+
 pub(crate) fn take_for_send(number:u64)->Option<(Vec<Queued>, ID3D12Resource)> {
     take_for_batch(number,&mut CutRefs::new(),false)
 }
 pub(crate) fn take_for_batch(number:u64, cuts:&mut CutRefs,enabled:bool)->Option<(Vec<Queued>, ID3D12Resource)> {
     debug_assert_eq!(cuts.len(),0);
     let share=enabled && !direct_wanted() && !crate::cardzones::times();
+    let next_buf = crate::perf_flags::opt_feed_reuse().then(|| W18_SPARE.take());
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED_BYTES.store(0, Ordering::Relaxed);
@@ -2000,9 +2031,16 @@ pub(crate) fn take_for_batch(number:u64, cuts:&mut CutRefs,enabled:bool)->Option
             pack.drain_into(staging,queued,number,share.then_some(&mut *cuts));
         }
         if feed.queued.is_empty() && cuts.len()==0 {
+            drop(feed);
+            if let Some(buf) = next_buf {
+                W18_SPARE.give(buf);
+            }
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
+        let queued = match next_buf {
+            Some(buf) => std::mem::replace(&mut feed.queued, buf),
+            None => std::mem::take(&mut feed.queued),
+        };
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         direct::sent(&queued, number);
         let heap = feed.heap.as_ref()?;
@@ -2021,7 +2059,8 @@ pub(crate) fn take_for_batch(number:u64, cuts:&mut CutRefs,enabled:bool)->Option
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let next_buf = crate::perf_flags::opt_feed_reuse().then(|| W18_SPARE.take());
+    let (mut queued, buffer) = {
         let mut feed = feed();
         QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
@@ -2030,9 +2069,16 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             pack.drain(staging, queued, number);
         }
         if feed.queued.is_empty() {
+            drop(feed);
+            if let Some(buf) = next_buf {
+                W18_SPARE.give(buf);
+            }
             return;
         }
-        let queued = std::mem::take(&mut feed.queued);
+        let queued = match next_buf {
+            Some(buf) => std::mem::replace(&mut feed.queued, buf),
+            None => std::mem::take(&mut feed.queued),
+        };
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         direct::sent(&queued, number);
         let Some(heap) = &feed.heap else { return };
@@ -2058,11 +2104,12 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
+    for q in queued.drain(..) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
     }
+    give_back(queued);
 }
 
 #[cfg(test)]
@@ -2424,5 +2471,24 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod bm4_w18_feed_reuse_tests {
+    use super::{W18_QUEUE_KEPT, W18_QUEUE_ROOM, W18Spare};
+
+    #[test]
+    fn spare_reuses_within_bounds_and_drops_oversize() {
+        let sp = W18Spare(std::sync::Mutex::new(Vec::new()));
+        let v1 = sp.take();
+        assert_eq!(v1.capacity(), W18_QUEUE_ROOM);
+        let ptr1 = v1.as_ptr();
+        sp.give(v1);
+        let v2 = sp.take();
+        assert_eq!(v2.as_ptr(), ptr1);
+        sp.give(Vec::with_capacity(W18_QUEUE_KEPT + 1));
+        let v3 = sp.take();
+        assert_eq!(v3.capacity(), W18_QUEUE_ROOM);
     }
 }

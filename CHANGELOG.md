@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.0 · Battlemage Edition · 2026-12-26
+
+- Translate DX12 command lists in parallel with LARP_DEFER_LISTS, prioritize recording, batch descriptor retirement and reuse heapfeed queues. Adapt translation workers (1–8) and preload workers (2–6) to the host CPU.
+- Add quick PT-BR and English controls and read-only preference import from 0.7.2 or 0.7.1. Preserve pipeline caches.
+- W21 internal downtown benchmark without FG improved from 20.24 to 21.81 FPS. The public build uses the 413-file DX12 set. Its performance remains to be measured.
+
+### Português
+
+- Tradução paralela de comandos DX12, prioridade de gravação, processamento de descritores em lote e reuso de filas. Ajuste automático de threads de tradução (1–8) e pré-carregamento (2–6) para outras CPUs.
+- Atalhos PT-BR e inglês, importação das opções da 0.7.2 ou 0.7.1 sem sobrescrever os arquivos anteriores e preservação dos caches.
+- A média sem FG no centro urbano passou de 20,24 para 21,81 FPS no teste interno da W21. O desempenho da versão pública com 413 arquivos DX12 ainda precisa ser medido.
+
 ## 0.7.1 · Battlemage Edition · 2026-12-23
 
 - Enabled the B580-validated **ReBAR Direct** (`GPU_UPLOAD`) stack by default (`LARP_HEAP_DIRECT=1`, `LARP_OBJECT_DIRECT=1`), writing ~89–92% of fed graphics-heap announcements and 99.2–99.8% of buffer-object closes directly into GPU-mapped memory (copy-queue traffic cut from 31.11 to 0.078 MB/frame, ~398× reduction).

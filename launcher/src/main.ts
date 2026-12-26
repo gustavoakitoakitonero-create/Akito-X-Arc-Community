@@ -3585,6 +3585,18 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dismiss-notice':
       setNotice()
       break
+    case 'quick-lang': {
+      const requested = triggerBtn?.dataset.lang
+      if (requested && requested !== getLanguage()) {
+        const nextLang = setLanguage(requested) as Language
+        config.language = nextLang
+        syncShellTranslations()
+        renderPane()
+        updateChrome()
+        void saveConfig(t('Launcher Language')).catch(() => undefined)
+      }
+      break
+    }
     case 'notice-open-setup':
       selectTab('Setup')
       break
@@ -4268,6 +4280,9 @@ function syncShellTranslations(): void {
     const button = document.querySelector<HTMLElement>(selector)
     if (button) button.title = t(key)
   }
+  document.querySelectorAll<HTMLButtonElement>('[data-action="quick-lang"]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.lang === getLanguage()))
+  })
   void syncWindowMaxState()
 }
 
@@ -4307,6 +4322,10 @@ function mountShell(): void {
             ).join('')}
           </nav>
           <div class="rail-footer">
+            <div class="arc-lang-toggle" role="group" aria-label="Language / Idioma">
+              <button type="button" class="btn sm" data-action="quick-lang" data-lang="pt-BR" aria-pressed="${getLanguage() === 'pt-BR'}" title="Português (Brasil)">PT-BR</button>
+              <button type="button" class="btn sm" data-action="quick-lang" data-lang="en" aria-pressed="${getLanguage() === 'en'}" title="English">EN</button>
+            </div>
             <div class="arc-build"><span class="arc-led"></span> INTEL ARC <span>DX12</span></div>
           </div>
         </aside>

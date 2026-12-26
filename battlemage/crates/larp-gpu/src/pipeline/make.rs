@@ -275,7 +275,10 @@ pub(crate) struct Pending {
     /// pipeline: never budget-drop it again (`ready` waits in full), so a
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    dropped_frames: AtomicU32,
+    /// Deduplicates `dropped_frames` increments so multiple draws of the same
+    /// uncached PSO within one frame count as a single skipped frame (W10).
+    last_drop_frame: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -355,7 +358,8 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frames: AtomicU32::new(0),
+            last_drop_frame: AtomicU64::new(u64::MAX),
             base: None,
         }
     }
@@ -377,7 +381,8 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frames: AtomicU32::new(0),
+            last_drop_frame: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
         }
     }
@@ -1261,10 +1266,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        match budgeted_wait(
+        match budgeted_wait_n(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            p.dropped_frames.load(Ordering::Relaxed),
+            pipeline_max_skips(),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -1277,10 +1283,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    note_dropped_frame(&p.dropped_frames, &p.last_drop_frame, frame);
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -1311,10 +1314,11 @@ enum BudgetedWait {
 /// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
 /// into a target kept across frames) keeps the default wait: drawn whole
 /// there, the pixels the mask leaves out would stay.
-fn budgeted_wait(
+fn budgeted_wait_n(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    dropped_frames: u32,
+    max_skips: u32,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -1326,9 +1330,49 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if !lasting && dropped_frames < max_skips => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+#[cfg(test)]
+fn budgeted_wait(
+    lasting: bool,
+    is_quad_variant: bool,
+    dropped_once: bool,
+    budget: Option<Duration>,
+    quad_variant_waits: bool,
+) -> BudgetedWait {
+    budgeted_wait_n(lasting, is_quad_variant, u32::from(dropped_once), 1, budget, quad_variant_waits)
+}
+
+fn note_dropped_frame(dropped_frames: &AtomicU32, last_drop_frame: &AtomicU64, frame: u64) -> bool {
+    if last_drop_frame.swap(frame, Ordering::Relaxed) == frame {
+        return false;
+    }
+    dropped_frames.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn parse_max_skips(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .map_or(1, |n| n.clamp(1, 64))
+}
+
+/// Opt-in per-PSO skipped-frame cap under `LARP_PIPELINE_WAIT_MS`
+/// (`LARP_PIPELINE_MAX_SKIPS`, default `1`, clamped `1..=64`).
+fn pipeline_max_skips() -> u32 {
+    static MAX: OnceLock<u32> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max_skips = parse_max_skips(std::env::var("LARP_PIPELINE_MAX_SKIPS").ok().as_deref());
+        if max_skips > 1 {
+            tracing::info!(
+                max_skips,
+                "pipelines: non-lasting PSO wait budget allows multiple skipped frames before full wait (LARP_PIPELINE_MAX_SKIPS)"
+            );
+        }
+        max_skips
+    })
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -2525,6 +2569,7 @@ fn wait(p: &Pending, frame: u64) {
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
+    boost_maker(p);
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
@@ -4610,6 +4655,45 @@ mod tests {
             seen.push(paused);
         }
         assert_eq!(seen, [false, true, true, true, false, false, false, true]);
+    }
+
+    #[test]
+    fn bm4_wave10_pipeline_wait_tests_w11_miss_once() {
+        let count = AtomicU32::new(0);
+        let last = AtomicU64::new(u64::MAX);
+        for frame in 0..16 {
+            assert!(note_dropped_frame(&count, &last, frame));
+            assert!(!note_dropped_frame(&count, &last, frame));
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn bm4_wave10_pipeline_wait_tests() {
+        assert_eq!(parse_max_skips(None), 1);
+        assert_eq!(parse_max_skips(Some("0")), 1);
+        assert_eq!(parse_max_skips(Some("16")), 16);
+        assert_eq!(parse_max_skips(Some("999")), 64);
+
+        let b = Some(Duration::from_millis(8));
+        for n in 0..16u32 {
+            assert_eq!(
+                budgeted_wait_n(false, false, n, 16, b, false),
+                BudgetedWait::Wait(Duration::from_millis(8))
+            );
+            assert_eq!(budgeted_wait_n(true, false, n, 16, b, false), BudgetedWait::DefaultPath);
+            assert_eq!(budgeted_wait_n(false, true, n, 16, b, false), BudgetedWait::SkipQuadVariant);
+        }
+        assert_eq!(budgeted_wait_n(false, false, 16, 16, b, false), BudgetedWait::DefaultPath);
+
+        let dropped = AtomicU32::new(0);
+        let last = AtomicU64::new(u64::MAX);
+        for _ in 0..10 {
+            note_dropped_frame(&dropped, &last, 42);
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        note_dropped_frame(&dropped, &last, 43);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -40,3 +40,16 @@ test('B580 visibility changes only the named baseline, independent of console an
     imposter_quality: 'default', grass_lod: 'default', small_cull_threshold: 'default',
   })
 })
+
+test('launcher exposes both English and Portuguese (Brazil) with quick sidebar toggle', async () => {
+  const fs = await import('node:fs')
+  const i18nSrc = fs.readFileSync(new URL('../src/i18n.ts', import.meta.url), 'utf8')
+  const ptSrc = fs.readFileSync(new URL('../src/locales/pt-BR.ts', import.meta.url), 'utf8')
+  const mainSrc = fs.readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8')
+  assert.ok(i18nSrc.includes("['en', 'English']"))
+  assert.ok(i18nSrc.includes("['pt-BR', 'Português (Brasil)']"))
+  assert.ok(ptSrc.includes('"Launcher Language": "Idioma do launcher"'))
+  assert.ok(mainSrc.includes('data-action="quick-lang" data-lang="en"'))
+  assert.ok(mainSrc.includes('data-action="quick-lang" data-lang="pt-BR"'))
+  assert.ok(mainSrc.includes("case 'quick-lang':"))
+})

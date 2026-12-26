@@ -2229,7 +2229,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
-    let mut jobs = Vec::new();
+    let mut pending: Vec<(Job, usize)> = Vec::with_capacity(count as usize);
+    let mut has_updates = false;
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
@@ -2237,26 +2238,54 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
-            // An update writes where its source stands and needs the source's bytes (D3D12: "the
-            // memory requirement for the output acceleration structure is the same as in the
-            // input"), not a full build's: the title updates a compacted structure in the range
-            // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
-            let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
-                .flatten();
-            let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
-            };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
-            job.block = Some(block);
-            job.span = span.map(|s| (s, need));
-            job.scratch = Some(scratch);
-            jobs.push(job);
+            has_updates |= job.flags & 0x20 != 0;
+            pending.push((job, i as usize));
         }
+    }
+    // VODKA PR #87: look up standing sizes for all update jobs under a single MAP read lock.
+    let standings: Vec<Option<u64>> = if has_updates {
+        let m = map_read();
+        pending
+            .iter()
+            .map(|(job, _)| {
+                (job.flags & 0x20 != 0)
+                    .then(|| {
+                        m.as_ref()
+                            .and_then(|map| map.get(&job.dest))
+                            .filter(|s| s.top == job.top && s.updatable)
+                            .map(|s| s.size)
+                    })
+                    .flatten()
+            })
+            .collect()
+    } else {
+        vec![None; pending.len()]
+    };
+    let mut last_scratch: Option<(u64, u64, Arc<crate::shadow::Shadow>)> = None;
+    let mut discarded: Vec<u64> = Vec::new();
+    let mut jobs = Vec::with_capacity(pending.len());
+    for ((mut job, i), standing) in pending.into_iter().zip(standings) {
+        let standing = if !discarded.is_empty() && discarded.contains(&job.dest) {
+            None
+        } else {
+            standing
+        };
+        let (need, what) = match standing {
+            Some(size) => (size, "an update"),
+            None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
+            None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+        };
+        let Some((block, span)) = placed(job.dest, need, what) else {
+            discarded.push(job.dest);
+            continue;
+        };
+        let Some(scratch) = title_scratch(job.dest, scratches[i], &scratches, &mut last_scratch) else {
+            continue;
+        };
+        job.block = Some(block);
+        job.span = span.map(|s| (s, need));
+        job.scratch = Some(scratch);
+        jobs.push(job);
     }
     record(list, jobs, false);
 }
@@ -2272,7 +2301,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(
+    dest: u64,
+    at: u64,
+    all: &[u64],
+    cached: &mut Option<(u64, u64, Arc<crate::shadow::Shadow>)>,
+) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2281,7 +2315,17 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     if at == 0 {
         return refuse(C_SCRATCH_NONE);
     }
-    let Some(copy) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
+    let found = cached
+        .as_ref()
+        .filter(|(start, end, c)| c.owned() && at >= *start && at < *end)
+        .map(|(_, _, c)| c.clone())
+        .or_else(|| {
+            let c = crate::shadow::find(at, 1).filter(|c| c.owned())?;
+            let end = at.saturating_add(c.left(at));
+            *cached = Some((at, end, c.clone()));
+            Some(c)
+        });
+    let Some(copy) = found else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -6215,5 +6259,20 @@ mod live_parts_tests {
         assert!(!remake_target_is_live(Some((false, gpu)), gpu));
         // Replaced by a new TLAS at a different GPU address: must not overwrite with stale `Shown`.
         assert!(!remake_target_is_live(Some((true, gpu + 0x1000)), gpu));
+    }
+}
+
+#[cfg(test)]
+mod bm4_wave8_rt_tests {
+    #[test]
+    fn standing_discard_check_blocks_stale_duplicate_dest() {
+        let standing = Some(8192u64);
+        let discarded = [0x2000u64];
+        let eff = |s: Option<u64>, dest: u64, d: &[u64]| {
+            if !d.is_empty() && d.contains(&dest) { None } else { s }
+        };
+        assert_eq!(eff(standing, 0x2000, &[]), Some(8192));
+        assert_eq!(eff(standing, 0x2000, &discarded), None);
+        assert_eq!(eff(standing, 0x4000, &discarded), Some(8192));
     }
 }

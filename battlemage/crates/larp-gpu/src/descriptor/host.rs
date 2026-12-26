@@ -1603,15 +1603,31 @@ impl HostHeap {
     /// returned).
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
+    pub(super) fn release_collecting(&self, first: u32, n: u32, retired: &mut Vec<ID3D12Resource>) {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(&self.next, &self.kept, &self.kept_raw, self.dynamic_base, self.dynamic, at, n, |given| {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        });
-        for old in old {
+        give_back_collecting(
+            &self.next,
+            &self.kept,
+            &self.kept_raw,
+            self.dynamic_base,
+            self.dynamic,
+            at,
+            n,
+            retired,
+            |given| {
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            },
+        );
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn release(&self, first: u32, n: u32) {
+        let mut retired = Vec::new();
+        self.release_collecting(first, n, &mut retired);
+        for old in retired {
             crate::host::retire(old);
         }
     }
@@ -3874,31 +3890,87 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     stores(view, unordered)
 }
 
-/// Whether the host supports typed unordered access views in `format`.
-fn typed_store(format: u32) -> bool {
-    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
-        return ok;
-    }
+fn query_typed_store(format: u32) -> Option<bool> {
+    let h = host()?;
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
         Format: DXGI_FORMAT(format as i32),
         ..Default::default()
     };
-    let ok = host().is_some_and(|h| {
-        // SAFETY: a plain query into a struct of its size.
-        unsafe {
-            h.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of_val(&support) as u32,
-            )
+    // SAFETY: a plain query into a struct of its size.
+    let result = unsafe {
+        h.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    result.ok()?;
+    Some(support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
+}
+
+fn typed_store_with(
+    format: u32,
+    fast: bool,
+    fast_table: &[std::sync::atomic::AtomicU8; 193],
+    overflow: &Mutex<Vec<(u32, bool)>>,
+    legacy: &Mutex<Vec<(u32, bool)>>,
+    probe: impl FnOnce(u32) -> Option<bool>,
+) -> bool {
+    if !fast {
+        let mut known = legacy.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+            return ok;
         }
-        .is_ok()
-            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-    });
+        let Some(ok) = probe(format) else {
+            return false;
+        };
+        known.push((format, ok));
+        return ok;
+    }
+    if let Some(slot) = fast_table.get(format as usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        return match slot.load(Relaxed) {
+            2 => true,
+            1 => false,
+            _ => match probe(format) {
+                Some(ok) => match slot.compare_exchange(0, if ok { 2 } else { 1 }, Relaxed, Relaxed) {
+                    Ok(_) => ok,
+                    Err(winner) => winner == 2,
+                },
+                None => false,
+            },
+        };
+    }
+    {
+        let known = overflow.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+            return ok;
+        }
+    }
+    let Some(ok) = probe(format) else {
+        return false;
+    };
+    let mut known = overflow.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, existing)) = known.iter().find(|(f, _)| *f == format) {
+        return existing;
+    }
     known.push((format, ok));
     ok
+}
+
+/// Whether the host supports typed unordered access views in `format`.
+fn typed_store(format: u32) -> bool {
+    static FAST: [std::sync::atomic::AtomicU8; 193] = [const { std::sync::atomic::AtomicU8::new(0) }; 193];
+    static OVERFLOW: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    static LEGACY: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    typed_store_with(
+        format,
+        crate::perf_flags::opt_draw_bind(),
+        &FAST,
+        &OVERFLOW,
+        &LEGACY,
+        query_typed_store,
+    )
 }
 
 /// Whether an unordered view in `format` can be made (any other view can):
@@ -4830,7 +4902,7 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// held: once they read free, another taker may get them and keep its own
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
-fn give_back<T>(
+fn give_back_collecting<T>(
     next: &Mutex<(u32, Vec<bool>)>,
     kept: &[Mutex<Option<T>>],
     kept_raw: &[std::sync::atomic::AtomicUsize],
@@ -4838,9 +4910,9 @@ fn give_back<T>(
     dynamic: u32,
     at: u32,
     n: u32,
+    retired: &mut Vec<T>,
     given: impl FnOnce(u32),
-) -> Vec<T> {
-    let mut old = Vec::new();
+) {
     let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
     let end = at.saturating_add(n).min(dynamic) as usize;
     if let Some(slots) = guard.1.get_mut(at as usize..end) {
@@ -4857,14 +4929,28 @@ fn give_back<T>(
                     if let Some(raw) = kept_raw.get(index) {
                         raw.store(0, std::sync::atomic::Ordering::Release);
                     }
-                    old.push(resource);
+                    retired.push(resource);
                 }
             }
             *taken = false;
         }
         given(count);
     }
-    drop(guard);
+}
+
+#[cfg(test)]
+fn give_back<T>(
+    next: &Mutex<(u32, Vec<bool>)>,
+    kept: &[Mutex<Option<T>>],
+    kept_raw: &[std::sync::atomic::AtomicUsize],
+    base: u32,
+    dynamic: u32,
+    at: u32,
+    n: u32,
+    given: impl FnOnce(u32),
+) -> Vec<T> {
+    let mut old = Vec::new();
+    give_back_collecting(next, kept, kept_raw, base, dynamic, at, n, &mut old, given);
     old
 }
 
@@ -6391,5 +6477,31 @@ impl HeapPassWalk {
 impl Drop for HeapPassWalk {
     fn drop(&mut self) {
         IN_HEAP_PASS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+mod bm4_w18_draw_bind_host_tests {
+    use super::typed_store_with;
+    use std::sync::{Mutex, TryLockError, atomic::AtomicU8};
+
+    #[test]
+    fn typed_store_fast_off_lock_and_non_poisoning() {
+        let fast = [const { AtomicU8::new(0) }; 193];
+        let overflow = Mutex::new(Vec::new());
+        let legacy = Mutex::new(Vec::new());
+        assert!(!typed_store_with(28, true, &fast, &overflow, &legacy, |_| None));
+        assert!(typed_store_with(28, true, &fast, &overflow, &legacy, |_| {
+            assert!(overflow.try_lock().is_ok());
+            assert!(legacy.try_lock().is_ok());
+            Some(true)
+        }));
+        assert!(typed_store_with(28, true, &fast, &overflow, &legacy, |_| panic!("cached")));
+        assert!(!typed_store_with(300, true, &fast, &overflow, &legacy, |_| Some(false)));
+        assert!(!typed_store_with(300, true, &fast, &overflow, &legacy, |_| panic!("cached")));
+        assert!(typed_store_with(28, false, &fast, &overflow, &legacy, |_| {
+            assert!(matches!(legacy.try_lock(), Err(TryLockError::WouldBlock)));
+            Some(true)
+        }));
     }
 }
